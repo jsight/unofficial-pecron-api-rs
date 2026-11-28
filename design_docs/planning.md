@@ -771,14 +771,15 @@
   x86_64/aarch64, macOS x86_64/arm64 and Windows x86_64, plus multi-architecture
   add-on image builds. Release tags are checked against `Cargo.toml` and
   `CHANGELOG.md`; the release job packages the TUI-enabled CLI for each target
-  and generates `SHA256SUMS`. Only publish and the one-tag cleanup job receive
-  `contents: write`. The cleanup job targets only `v0.1.0`, removes its GitHub
-  Release after the publish attempt, and verifies the release API returns 404;
-  the source tag remains.
+  and generates `SHA256SUMS`. Only the publish job receives `contents: write`.
+  Within that job, cleanup targets only `v0.1.0` and runs only after the
+  release-create step succeeds; it then verifies the release API returns 404.
+  The source tag remains.
 - Added `scripts/package-cli.sh` and its archive contract test. The archive
   contains the executable, license, changelog, README, public docs and examples;
-  it also includes `design_docs/planning.md` to keep the README's relative link
-  valid, while omitting local Supervisor config and deployment files. A real
+  it deliberately excludes internal `design_docs/planning.md`, local Supervisor
+  config and deployment files. The README links to the public source ledger
+  instead of a file omitted from release archives. A real
   Linux release binary was packaged and
   extracted; `pecron --help`, `pecron tui --help`, the refresh option, and the
   generated checksum all passed. Synthetic Linux and Windows archive contracts
@@ -797,9 +798,34 @@
   test jobs failed with exit code 101, and the add-on image build exposed a
   missing `README.md` in the Docker build context. The Dockerfile now copies the
   embedded README, and platform tests run serially with a failure summary for
-  the rerun. The `v0.1.0` tag workflow has not run yet; `.30` (CI) and `.28`
-  (release) remain in progress. Commit `cae10a9` is pushed to `main`; no version
-  tag or remote release has been created.
+  the rerun. The `v0.1.0` tag workflow has not run; `.30` (CI) is in progress
+  and `.28` (release) remains open. Commits `cae10a9`, `cec1b1f`, `fac2d0d3`,
+  and `81170c6` are on `main`; no version tag or remote release has been created.
+
+### Hosted CI validation `.30` — 2026-11-28
+
+- The first hosted matrix run
+  [46117817947](https://github.com/jsight/unofficial-pecron-api-rs/actions/runs/46117817947)
+  passed Linux x86_64/aarch64, Windows x86_64, MSRV and Linux quality. It
+  exposed a missing `README.md` in the add-on Docker build context and exact
+  retry-time assertions failing on macOS. Commit `cec1b1f` added the README to
+  the Docker context and serialized platform tests with a failure summary.
+- Run
+  [46118640800](https://github.com/jsight/unofficial-pecron-api-rs/actions/runs/46118640800)
+  passed Linux x86_64/aarch64, Windows x86_64, Rust 1.85, macOS x86_64, and
+  macOS arm64 compilation. The macOS arm64 log isolated two exact virtual
+  elapsed-time assertions around real loopback HTTP in `cloud/fallback.rs`:
+  observed `4.984s` versus `3s`, and `8s` versus `6s`. Run
+  [46119074954](https://github.com/jsight/unofficial-pecron-api-rs/actions/runs/46119074954)
+  reproduced the same failure; its add-on image build was canceled when the
+  next commit superseded the run.
+- Commit `81170c6` removes those timing assertions while retaining HTTP
+  attempt-count checks and the separate exact exponential-delay unit test. The
+  focused ten fallback tests, serialized all-feature suite (274 tests plus
+  4 doctests), formatting and strict Clippy pass locally with loopback enabled.
+  Hosted run
+  [46119523253](https://github.com/jsight/unofficial-pecron-api-rs/actions/runs/46119523253)
+  is in progress; the `.30` gate and add-on image validation remain pending.
 
 **Research date:** 2026-11-27\
 **Workspace:** `unofficial-pecron-api-rs`\
@@ -807,8 +833,8 @@
 tasks. Tasks `.1`–`.22`, `.24`–`.27`, and `.29` are closed. Local packaging,
 MSRV, artifact, and workflow-review gates for `.23` passed; it remains in
 progress until GitHub Actions and versioned release validations in `.30` and
-`.28` pass. Tasks `.28` and `.30` are in progress; parent acceptance remains
-open.
+`.28` pass. Task `.30` is in progress, `.28` is open and blocked by `.30`, and
+parent acceptance remains open.
 
 Release engineering follow-up is tracked by GUR tasks `.29` (initial commit),
 `.30` (cross-platform CI), and `.28` (versioned release pipeline). The release
@@ -1140,10 +1166,10 @@ does not block the library API or transport work.
 
 Every child task has at least one linked gate, and every task description
 includes upstream source/test references. The stored records contain 67 child
-gates plus one parent acceptance gate. Tasks `.1`–`.22` and `.24`–`.27` are
-closed with their linked gates passed. `.23` has four local gates passed and
-one native CI/release gate pending; `.28`–`.30` and the parent acceptance task
-remain open.
+gates plus one parent acceptance gate. Tasks `.1`–`.22`, `.24`–`.27`, and `.29`
+are closed with their linked gates passed. `.23` has four local gates passed
+and one native CI/release gate pending; `.28` is open, `.30` is in progress
+with hosted validation running, and the parent acceptance task remains open.
 
 | Task | Linked gate IDs | Gate intent |
 | --- | --- | --- |
@@ -1176,7 +1202,7 @@ remain open.
 | `.27` | `gate-a97868f2`, `gate-37692480`, `gate-3c03878d`, `gate-ad496647` | Legacy smoke; fake broker reconnect/lifecycle; Supervisor schema and isolated build; package security (all passed) |
 | `.28` | `gate-b92eaf54`, `gate-28192a0d` | Temporary versioned release artifacts; release removal and 404 verification |
 | `.29` | `gate-a7158bd8` | Initial commit includes complete source and leaves a clean worktree |
-| `.30` | `gate-7db88c4b` | GitHub Actions quality/build/test matrix |
+| `.30` | `gate-7db88c4b` (revalidation pending) | GitHub Actions quality/build/test matrix |
 | Parent | `gate-5cf7acaa` | Full parity acceptance and child-gate closeout |
 
 The quality gates use fake HTTP/TCP/GATT/MQTT peers, fixed clocks and fixtures

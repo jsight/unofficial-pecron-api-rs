@@ -409,4 +409,4 @@ its [`tests/README.md`](https://github.com/attractify-logan/pecron-monitor/blob/
 and [`known-pecron-api-quirks.md`](https://github.com/attractify-logan/pecron-monitor/blob/main/docs/known-pecron-api-quirks.md).
 The behavioral matrix and current hardware-validation limits are summarized in
 [`docs/parity-and-limitations.md`](docs/parity-and-limitations.md); detailed
-source/test mappings remain in [`design_docs/planning.md`](design_docs/planning.md).
+source/test mappings remain in the [planning document](https://github.com/jsight/unofficial-pecron-api-rs/blob/main/design_docs/planning.md).

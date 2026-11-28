@@ -43,6 +43,10 @@ if grep -Eq '^(design_docs|\.github|config\.yaml|Dockerfile)(/|$)' "$test_root/a
     echo "CLI archive contains internal, deployment, or local configuration material" >&2
     exit 1
 fi
+if grep -Fq '](design_docs/' "$repo_root/README.md"; then
+    echo "Packaged README points to an internal file omitted from the release archive" >&2
+    exit 1
+fi
 tar -xzf "$archive" -C "$test_root/out"
 output=$("$test_root/out/pecron")
 test "$output" = "synthetic pecron package test"
