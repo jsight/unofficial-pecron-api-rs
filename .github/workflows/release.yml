@@ -117,14 +117,14 @@ jobs:
         id: create_release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/pecron-*.tar.gz dist/SHA256SUMS --verify-tag --generate-notes
+        run: gh release create --repo "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" dist/pecron-*.tar.gz dist/SHA256SUMS --verify-tag --generate-notes
 
       - name: Verify each platform archive is attached
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          assets="$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name')"
+          assets="$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
           for target in \
             x86_64-unknown-linux-gnu \
             aarch64-unknown-linux-gnu \
@@ -147,7 +147,7 @@ jobs:
             exit 1
           fi
 
-          gh release delete "$TAG" --yes
+          gh release delete "$TAG" --repo "$REPOSITORY" --yes
 
           status="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
             --header "Accept: application/vnd.github+json" \

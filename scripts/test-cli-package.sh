@@ -92,4 +92,16 @@ if ! grep -A4 -F 'uses: actions/download-artifact@v6' "$repo_root/.github/workfl
     echo "Release workflow must download only pecron-* CLI archives" >&2
     exit 1
 fi
+if ! grep -Fq 'gh release create --repo "$GITHUB_REPOSITORY"' "$repo_root/.github/workflows/release.yml"; then
+    echo "Release creation must specify its repository because the publish job has no checkout" >&2
+    exit 1
+fi
+if ! grep -Fq 'gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY"' "$repo_root/.github/workflows/release.yml"; then
+    echo "Release asset verification must specify its repository because the publish job has no checkout" >&2
+    exit 1
+fi
+if ! grep -Fq 'gh release delete "$TAG" --repo "$REPOSITORY"' "$repo_root/.github/workflows/release.yml"; then
+    echo "Temporary release cleanup must specify its repository because the publish job has no checkout" >&2
+    exit 1
+fi
 printf 'CLI archive and release artifact contracts passed\n'

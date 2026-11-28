@@ -911,8 +911,22 @@
   max-attempt socket test used Tokio's paused clock with real TCP listeners.
   The local fix removes the paused clock and reduces test-only retry delays to
   milliseconds; all ten cloud fallback tests pass locally with loopback access.
-  The tag still points to `78a2e70`; the fix commit and another tag run are
-  pending.
+  Commit `5a0a64a` removes the paused clock from both socket integration tests
+  and reduces their test-only retry delays to milliseconds. It was pushed to
+  `main`. CI run
+  [46126989252](https://github.com/jsight/unofficial-pecron-api-rs/actions/runs/46126989252)
+  passed all nine jobs, including macOS arm64 tests, Windows, and both add-on
+  architectures. Release run
+  [46127002133](https://github.com/jsight/unofficial-pecron-api-rs/actions/runs/46127002133)
+  passed version validation, all five CLI platform builds/archives, and both
+  add-on image builds, then failed at `gh release create`: the publish job has
+  no checkout and the command had no explicit `--repo`, so GitHub CLI could
+  not discover a git repository. `gh release view v0.1.0 --repo
+  jsight/unofficial-pecron-api-rs` confirms no release was created. The
+  workflow now supplies `--repo` to release create/view/delete, and
+  `scripts/test-cli-package.sh` asserts all three commands are repository
+  explicit. The contract, YAML parse, and `git diff --check` pass locally. A
+  fix commit and another tag retry are pending.
 
 **Research date:** 2026-11-27\
 **Workspace:** `unofficial-pecron-api-rs`\
@@ -922,9 +936,13 @@ four gates passed and its cross-platform release gate failed on the Windows
 release artifact issue; it remains in progress. `.28` has one failed artifact
 gate and one pending release-removal gate. Windows path normalization is
 validated in release CI; the new artifact filter passes its local contract.
-The latest release run exposed a paused-clock/loopback interaction in the macOS
-arm64 test suite; the local fix passes focused tests and needs hosted
-revalidation. Parent acceptance remains open.
+The latest CI run passed across all nine jobs, including the previously failing
+macOS arm64 fallback tests. The retagged release run built every CLI archive and
+both add-on images but failed before creating a release because the publish job
+could not infer the repository outside a checkout. An explicit repository was
+added to all GitHub CLI release operations and guarded by the local contract;
+hosted revalidation and temporary-release cleanup remain. Parent acceptance
+remains open.
 
 Release engineering follow-up is tracked by GUR tasks `.29` (initial commit),
 `.30` (cross-platform CI), and `.28` (versioned release pipeline). The release
