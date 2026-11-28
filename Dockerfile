@@ -1,15 +1,21 @@
 FROM rust:1.85-alpine3.21 AS builder
 
+ARG TARGETARCH
+
 RUN apk add --no-cache build-base dbus-dev musl-dev pkgconf
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY README.md ./README.md
 COPY src ./src
-RUN cargo build --release --locked --no-default-features --features ha-addon --bin pecron-addon
+RUN if [ "$TARGETARCH" = "arm64" ]; then \
+      RUSTFLAGS="-C link-arg=-latomic" cargo build --release --locked --no-default-features --features ha-addon --bin pecron-addon; \
+    else \
+      cargo build --release --locked --no-default-features --features ha-addon --bin pecron-addon; \
+    fi
 
 FROM ghcr.io/home-assistant/base:3.24
 
-RUN apk add --no-cache dbus-libs
+RUN apk add --no-cache dbus-libs libatomic
 COPY --from=builder /build/target/release/pecron-addon /usr/local/bin/pecron-addon
 COPY rootfs/ /
 RUN chmod 0755 /etc/services.d/pecron/run

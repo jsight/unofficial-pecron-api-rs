@@ -799,8 +799,9 @@
   missing `README.md` in the Docker build context. The Dockerfile now copies the
   embedded README, and platform tests run serially with a failure summary for
   the rerun. The `v0.1.0` tag workflow has not run; `.30` (CI) is in progress
-  and `.28` (release) remains open. Commits `cae10a9`, `cec1b1f`, `fac2d0d3`,
-  and `81170c6` are on `main`; no version tag or remote release has been created.
+  and `.28` (release) is in progress behind `.30`. Commits `cae10a9`, `cec1b1f`,
+  `fac2d0d3`, `81170c6`, and `dbac6d4` are on `main`; no version tag or remote
+  release has been created.
 
 ### Hosted CI validation `.30` — 2026-11-28
 
@@ -825,7 +826,15 @@
   4 doctests), formatting and strict Clippy pass locally with loopback enabled.
   Hosted run
   [46119523253](https://github.com/jsight/unofficial-pecron-api-rs/actions/runs/46119523253)
-  is in progress; the `.30` gate and add-on image validation remain pending.
+  passed the eight Rust/quality jobs but was still building the QEMU-based add-on
+  image when commit `dbac6d4` replaced it with native amd64 and arm64 runner jobs.
+  The corresponding run
+  [46120069065](https://github.com/jsight/unofficial-pecron-api-rs/actions/runs/46120069065)
+  passed every Rust/quality job and the amd64 image build; its native aarch64
+  image build failed during Docker's `cargo build`. The CI workflow now captures
+  plain Buildx output, includes compiler output in the job summary, and emits
+  error annotations so the next run exposes the failure cause. Gate `.30` and
+  add-on image validation remain pending.
 
 **Research date:** 2026-11-27\
 **Workspace:** `unofficial-pecron-api-rs`\
@@ -833,7 +842,7 @@
 tasks. Tasks `.1`–`.22`, `.24`–`.27`, and `.29` are closed. Local packaging,
 MSRV, artifact, and workflow-review gates for `.23` passed; it remains in
 progress until GitHub Actions and versioned release validations in `.30` and
-`.28` pass. Task `.30` is in progress, `.28` is open and blocked by `.30`, and
+`.28` pass. Tasks `.30` and `.28` are in progress, with `.28` blocked by `.30`;
 parent acceptance remains open.
 
 Release engineering follow-up is tracked by GUR tasks `.29` (initial commit),
@@ -1166,10 +1175,11 @@ does not block the library API or transport work.
 
 Every child task has at least one linked gate, and every task description
 includes upstream source/test references. The stored records contain 67 child
-gates plus one parent acceptance gate. Tasks `.1`–`.22`, `.24`–`.27`, and `.29`
-are closed with their linked gates passed. `.23` has four local gates passed
-and one native CI/release gate pending; `.28` is open, `.30` is in progress
-with hosted validation running, and the parent acceptance task remains open.
+gates plus one parent acceptance gate; 63 child gates are passed, three are
+pending, and the `.30` gate has a failed run awaiting revalidation. Tasks
+`.1`–`.22`, `.24`–`.27`, and `.29` are closed with their linked gates passed.
+`.23` has four local gates passed and one native CI/release gate pending; `.28`
+and `.30` are in progress, and the parent acceptance task remains open.
 
 | Task | Linked gate IDs | Gate intent |
 | --- | --- | --- |

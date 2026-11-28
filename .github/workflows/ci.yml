@@ -129,8 +129,28 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: docker/setup-buildx-action@v4
-      - uses: docker/build-push-action@v7
-        with:
-          context: .
-          platforms: ${{ matrix.platform }}
-          push: false
+      - name: Build add-on image
+        id: addon_build
+        shell: bash
+        run: |
+          set -o pipefail
+          docker buildx build \
+            --platform "${{ matrix.platform }}" \
+            --progress=plain \
+            --output "type=oci,dest=$RUNNER_TEMP/pecron-addon-${{ matrix.arch }}.oci.tar" \
+            . 2>&1 | tee "$RUNNER_TEMP/addon-build.log"
+      - name: Summarize add-on build failure
+        if: failure() && steps.addon_build.outcome == 'failure'
+        shell: bash
+        run: |
+          details="$(grep -E 'error|failed to|ERROR:|^ *--> ' "$RUNNER_TEMP/addon-build.log" | tail -n 40 | tr '\n' ';' || true)"
+          if [[ -z "$details" ]]; then
+            details="$(tail -n 100 "$RUNNER_TEMP/addon-build.log" | tr '\n' ';')"
+          fi
+          echo "::error title=Home Assistant image build failed::$details"
+          {
+            echo "### ${{ matrix.arch }} add-on image build failure"
+            echo '```text'
+            tail -n 160 "$RUNNER_TEMP/addon-build.log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
