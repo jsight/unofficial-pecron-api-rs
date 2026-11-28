@@ -837,11 +837,30 @@
   [46120816658](https://github.com/jsight/unofficial-pecron-api-rs/actions/runs/46120816658)
   still failed its aarch64 image link while all Rust/quality, Linux/macOS/
   Windows, MSRV, and amd64 image jobs passed. GitHub's failure annotation
-  truncated the linker command before its diagnostics. The Dockerfile now
-  disables GCC outline atomics for the aarch64 musl C build, and CI filters
-  linker diagnostics so another failure remains readable. Local Docker access
-  is unavailable, so hosted CI must validate the update. Gate `.30` remains
-  pending revalidation.
+  truncated the linker command before its diagnostics. Inspection of the full
+  log showed `-nodefaultlibs` followed by `-latomic`; GCC identifies this
+  undefined symbol as an outlined atomic helper. Commit `74e9b4a` passed
+  `CFLAGS_aarch64_unknown_linux_musl=-mno-outline-atomics` to `cargo build`,
+  but inspection of `libdbus-sys`'s `build.rs` showed its default path merely
+  uses `pkg-config` to link the precompiled Alpine D-Bus library, so that flag
+  cannot affect its C compilation. The replacement builds D-Bus using the
+  crate's `vendored` feature and sets the target-specific CFLAGS in the Docker
+  build environment; dbus-rs documents that `vendored` builds and statically
+  links libdbus ([feature documentation](https://docs.rs/crate/dbus/0.9.12)).
+  The add-on contract checks both settings and that system D-Bus dev/runtime
+  libraries are not used. GCC documents that this option disables calls to
+  out-of-line atomic helpers
+  ([AArch64 options](https://gcc.gnu.org/onlinedocs/gcc/AArch64-Options.html)).
+  Run
+  [46121514524](https://github.com/jsight/unofficial-pecron-api-rs/actions/runs/46121514524)
+  for `74e9b4a` confirmed the same unresolved helper; its Rust/platform/MSRV/
+  quality and amd64 image jobs passed. The new vendored path passes all five
+  add-on contract tests, formatting, `cargo tree` feature inspection, the
+  no-default-features library check, and the locked release build from
+  `scripts/check-addon-build-context.sh`. `readelf` confirms the local vendored
+  binary has no dynamic `libdbus` dependency. Local Docker access is unavailable,
+  so hosted CI must validate this replacement. Gate
+  `.30` remains failed awaiting revalidation.
 
 **Research date:** 2026-11-27\
 **Workspace:** `unofficial-pecron-api-rs`\

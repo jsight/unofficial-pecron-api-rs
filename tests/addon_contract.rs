@@ -153,7 +153,11 @@ fn image_build_only_copies_runtime_inputs_and_never_the_workspace_or_options() {
     assert!(dockerfile.contains("COPY src ./src"));
     assert!(dockerfile.contains("--no-default-features --features ha-addon"));
     assert!(dockerfile.contains("CFLAGS_aarch64_unknown_linux_musl=\"-mno-outline-atomics\""));
-    assert!(dockerfile.contains("apk add --no-cache dbus-libs"));
+    assert!(!dockerfile.contains("dbus-dev"));
+    assert!(!dockerfile.contains("dbus-libs"));
+    let manifest = fs::read_to_string("Cargo.toml").unwrap();
+    assert!(manifest.contains("\"dep:dbus\""));
+    assert!(manifest.contains("features = [\"vendored\"]"));
     assert!(!dockerfile.lines().any(|line| line.trim() == "COPY . ."));
     assert!(!dockerfile.contains("ARG PECRON_PASSWORD"));
     assert!(!dockerfile.contains("ARG MQTT_PASSWORD"));

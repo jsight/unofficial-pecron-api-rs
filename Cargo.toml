@@ -30,7 +30,7 @@ ble = ["dep:btleplug", "dep:futures-util"]
 cloud-mqtt = ["dep:rumqttc", "dep:rustls", "dep:rustls-native-certs"]
 cli = ["dep:clap", "dep:rpassword"]
 tui = ["cli", "dep:crossterm", "dep:ratatui", "dep:futures-util"]
-ha-addon = ["ble", "cloud-mqtt", "dep:libc"]
+ha-addon = ["ble", "cloud-mqtt", "dep:libc", "dep:dbus"]
 
 [[bin]]
 name = "pecron"
@@ -71,6 +71,9 @@ rumqttc = { version = "0.25.1", default-features = false, features = ["use-rustl
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 rustls-native-certs = { version = "0.8", optional = true }
 libc = { version = "0.2", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+dbus = { version = "0.9.12", features = ["vendored"], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
