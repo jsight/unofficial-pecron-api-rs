@@ -70,8 +70,8 @@ for transport selection, setup, confirmation, and scripting details.
 The optional Ratatui dashboard is enabled with `--features tui`:
 
 ```sh
-cargo run --features tui -- tui
-cargo run --features tui -- tui --refresh-seconds 70
+cargo run --features tui --bin pecron -- tui
+cargo run --features tui --bin pecron -- tui --refresh-seconds 70
 ```
 
 It provides device navigation, battery/power/freshness cards, details, source

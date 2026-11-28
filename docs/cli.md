@@ -54,9 +54,12 @@ overrides the saved poll interval for this invocation; cloud-enabled modes
 still enforce the Pecron REST polling floor.
 
 ```sh
-cargo run --features tui -- tui
-cargo run --features tui -- tui --refresh-seconds 70
+cargo run --features tui --bin pecron -- tui
+cargo run --features tui --bin pecron -- tui --refresh-seconds 70
 ```
+
+The package also defines the `pecron-addon` binary, so Cargo needs the
+`--bin pecron` option to choose the CLI when running from this workspace.
 
 The dashboard shows battery, input/output power, temperature, transport,
 quality and data age, with separate device detail, source diagnostic and raw
