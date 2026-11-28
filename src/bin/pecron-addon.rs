@@ -214,6 +214,7 @@ async fn run() -> Result<()> {
         command_device_keys,
         command_sender,
         ha_shutdown_receiver,
+        || {},
     ));
 
     let mut alerts = AlertManager::new(config.alerts.clone())?;
@@ -612,29 +613,36 @@ async fn start_cloud_mqtt(
     })
 }
 
-async fn run_ha_mqtt(
+async fn graceful_mqtt_disconnect(client: &AsyncClient, event_loop: &mut rumqttc::EventLoop) {
+    let _ = client.disconnect().await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match event_loop.poll().await {
+                Ok(Event::Outgoing(Outgoing::Disconnect)) => break,
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await;
+}
+
+async fn run_ha_mqtt<F>(
     client: AsyncClient,
     mut event_loop: rumqttc::EventLoop,
     bridge: Arc<Mutex<HomeAssistantBridge<RumqttPublisher>>>,
     device_keys: Vec<String>,
     commands: mpsc::Sender<(String, String)>,
     mut shutdown: watch::Receiver<bool>,
-) {
+    mut on_disconnect_error: F,
+) where
+    F: FnMut() + Send + 'static,
+{
     let mut last_connection_notice = None;
     loop {
         tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
-                    let _ = client.disconnect().await;
-                    let _ = tokio::time::timeout(Duration::from_secs(3), async {
-                        loop {
-                            match event_loop.poll().await {
-                                Ok(Event::Outgoing(Outgoing::Disconnect)) | Err(_) => break,
-                                Ok(_) => {}
-                            }
-                        }
-                    })
-                    .await;
                     break;
                 }
             }
@@ -659,6 +667,7 @@ async fn run_ha_mqtt(
                 }
                 Ok(_) => {}
                 Err(_) => {
+                    on_disconnect_error();
                     let now = tokio::time::Instant::now();
                     if last_connection_notice
                         .is_none_or(|last: tokio::time::Instant| now.duration_since(last) >= Duration::from_secs(30))
@@ -674,6 +683,7 @@ async fn run_ha_mqtt(
             }
         }
     }
+    graceful_mqtt_disconnect(&client, &mut event_loop).await;
 }
 
 async fn execute_ha_command(
@@ -1059,6 +1069,39 @@ mod tests {
         Ok(())
     }
 
+    async fn fake_mqtt_broker_during_shutdown_retry(
+        listener: TcpListener,
+        shutdown_seen: oneshot::Sender<()>,
+    ) -> io::Result<()> {
+        let (mut first, _) = listener.accept().await?;
+        let (header, _) = read_packet(&mut first).await?;
+        if header >> 4 != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "first packet was not CONNECT",
+            ));
+        }
+        write_packet(&mut first, 0x20, &[0, 0]).await?;
+        drop(first);
+
+        let (mut second, _) = listener.accept().await?;
+        let (header, _) = read_packet(&mut second).await?;
+        if header >> 4 != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "reconnected session did not start with CONNECT",
+            ));
+        }
+        write_packet(&mut second, 0x20, &[0, 0]).await?;
+        loop {
+            let (header, _) = read_packet(&mut second).await?;
+            if header >> 4 == 14 {
+                let _ = shutdown_seen.send(());
+                return Ok(());
+            }
+        }
+    }
+
     #[test]
     fn mqtt_transport_uses_verified_tls_and_the_correct_default_port_when_enabled() {
         let config = unofficial_pecron_api_rs::HomeAssistantConfig {
@@ -1140,6 +1183,7 @@ mod tests {
                 vec![device.device_key],
                 command_sender,
                 shutdown_receiver,
+                || {},
             ));
 
             let received = tokio::time::timeout(Duration::from_secs(5), command_receiver.recv())
@@ -1165,5 +1209,66 @@ mod tests {
         })
         .await
         .expect("MQTT lifecycle completes within the test deadline");
+    }
+
+    #[tokio::test]
+    async fn mqtt_shutdown_during_reconnect_backoff_sends_graceful_disconnect() {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (shutdown_sender, shutdown_receiver) = oneshot::channel();
+            let broker = tokio::spawn(fake_mqtt_broker_during_shutdown_retry(
+                listener,
+                shutdown_sender,
+            ));
+
+            let options =
+                MqttOptions::new("addon-shutdown-retry-test", "127.0.0.1", address.port());
+            let (client, event_loop) = AsyncClient::new(options, 16);
+            let bridge = HomeAssistantBridge::new(
+                Arc::new(RumqttPublisher {
+                    client: client.clone(),
+                }),
+                HomeAssistantMqttConfig {
+                    clear_discovery_on_connect: false,
+                    ..HomeAssistantMqttConfig::default()
+                },
+            )
+            .unwrap();
+            let (command_sender, _command_receiver) = mpsc::channel(1);
+            let (shutdown, shutdown_receiver_service) = watch::channel(false);
+            let (retrying_sender, retrying_receiver) = oneshot::channel();
+            let mut retrying_sender = Some(retrying_sender);
+            let service = tokio::spawn(run_ha_mqtt(
+                client,
+                event_loop,
+                Arc::new(Mutex::new(bridge)),
+                Vec::new(),
+                command_sender,
+                shutdown_receiver_service,
+                move || {
+                    if let Some(sender) = retrying_sender.take() {
+                        let _ = sender.send(());
+                    }
+                },
+            ));
+
+            tokio::time::timeout(Duration::from_secs(3), retrying_receiver)
+                .await
+                .expect("service observed the broker disconnect")
+                .expect("retry-path observer stays open");
+            let _ = shutdown.send(true);
+            tokio::time::timeout(Duration::from_secs(4), shutdown_receiver)
+                .await
+                .expect("shutdown reconnects and sends MQTT DISCONNECT")
+                .expect("fake broker observes graceful DISCONNECT");
+            tokio::time::timeout(Duration::from_secs(2), service)
+                .await
+                .expect("MQTT task shuts down")
+                .expect("MQTT task joins");
+            broker.await.unwrap().unwrap();
+        })
+        .await
+        .expect("MQTT shutdown during reconnect backoff completes within the test deadline");
     }
 }

@@ -934,19 +934,37 @@
   published and verified, both add-on images built, and the temporary release
   was deleted with HTTP 404 confirmation. Independently confirmed the release
   is absent and the `v0.1.0` source tag remains on `0fb662a`.
+- The documentation-only CI run
+  [46128128586](https://github.com/jsight/unofficial-pecron-api-rs/actions/runs/46128128586)
+  failed on Windows attempt 1 in
+  `tests::mqtt_lifecycle_replays_discovery_resubscribes_and_shuts_down` at the
+  fake broker's graceful `DISCONNECT` assertion (`RecvError(())`). Attempt 2
+  passed. Earlier run 46122503211 showed the same Windows-only fail-then-pass
+  pattern; both CI and release run 46127556067 passed the same code. Inspection
+  found shutdown during `run_ha_mqtt`'s reconnect-error wait could break out
+  before reaching its graceful-disconnect code. GUR task `.31` now tracks this
+  reliability fix. The service routes every loop exit through one bounded
+  disconnect routine, retries transient event-loop errors during cleanup, and
+  has a fake-broker regression that signals shutdown only after the reconnect
+  error branch is entered and verifies `DISCONNECT` on the new connection.
+  Local all-features tests, strict Clippy, rustfmt and whitespace checks pass;
+  hosted CI and a retagged release run remain pending.
 
 **Research date:** 2026-11-27\
 **Workspace:** `unofficial-pecron-api-rs`\
-**Status:** The research and GUR work breakdown cover 30 child tasks. All child
-tasks are closed with all linked gates passed. The current CI and release runs
-passed on `0fb662a`; the release pipeline validated all five target archives,
-`SHA256SUMS`, both add-on images, and temporary-release removal. The parent
-acceptance gate is pending its final full-goal audit.
+**Status:** The research and GUR work breakdown cover 31 child tasks. Tasks
+`.1`–`.30` are closed with their linked gates passed; `.31` is in progress with
+focused local coverage passing and hosted CI/release revalidation pending. CI
+and release run 461275 passed on `0fb662a`, including all platforms, five
+archives, checksums, both add-on images and temporary-release removal. The
+parent acceptance gate remains pending the `.31` reliability fix and final
+full-goal audit.
 
 Release engineering follow-up is tracked by GUR tasks `.29` (initial commit),
-`.30` (cross-platform CI), and `.28` (versioned release pipeline). The release
-task has separate gates for validating published artifacts and removing the
-temporary `v0.1.0` GitHub Release.
+`.30` (cross-platform CI), `.28` (versioned release pipeline), and `.31`
+(MQTT graceful shutdown during reconnect). The release task has separate gates
+for validating published artifacts and removing the temporary `v0.1.0` GitHub
+Release.
 
 ## Goal
 
