@@ -161,6 +161,9 @@ enum Command {
         /// Override the configured monitor refresh cadence in seconds.
         #[arg(long, value_name = "SECONDS")]
         refresh_seconds: Option<u64>,
+        /// Open the setup wizard before the live dashboard.
+        #[arg(long)]
+        setup: bool,
     },
     /// Run the interactive cloud setup wizard and save a secure config.
     Setup {
@@ -375,7 +378,10 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Status { watch } => return run_monitor(&cli, *watch).await,
         Command::Monitor => return run_monitor(&cli, true).await,
         #[cfg(feature = "tui")]
-        Command::Tui { refresh_seconds } => {
+        Command::Tui {
+            refresh_seconds,
+            setup,
+        } => {
             if cli.json {
                 return Err(PecronError::InvalidInput(
                     "the interactive dashboard cannot be combined with --json".into(),
@@ -386,9 +392,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     "the live dashboard requires an interactive terminal".into(),
                 ));
             }
-            return run_monitor_mode(&cli, true, false, true, *refresh_seconds)
-                .await
-                .map(|_| ());
+            return run_tui_command(&cli, *setup, *refresh_seconds).await;
         }
         Command::Set { .. } => return run_set(&cli).await,
         Command::Tsl { writable } => return run_tsl(&cli, *writable).await,
@@ -651,12 +655,7 @@ async fn run_setup(cli: &Cli, auto: bool) -> Result<()> {
         ));
     }
     let (client, email, password) = connect_with_credentials(cli).await?;
-    let account_devices = client.get_devices().await?;
-    if account_devices.is_empty() {
-        return Err(PecronError::DeviceNotFound(
-            "the account has no bound Pecron devices".into(),
-        ));
-    }
+    let account_devices = setup_account_devices(&client).await?;
     let keys = if auto {
         account_devices
             .iter()
@@ -670,64 +669,45 @@ async fn run_setup(cli: &Cli, auto: bool) -> Result<()> {
                 device.device_name, device.product_name, device.device_key
             );
         }
-        let answer = prompt_line("Device keys to configure (comma-separated): ")?;
-        answer
-            .split(',')
-            .map(str::trim)
-            .filter(|key| !key.is_empty())
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
+        let answer = prompt_line("Device keys to configure (comma-separated, Enter for all): ")?;
+        setup_device_selection(&account_devices, &answer)
     };
     let existing = load_config_optional(cli)?.unwrap_or_default();
-    let selected = crate::config::select_bound_devices(&account_devices, &keys, &existing.devices)?;
-    let mut configured = Vec::with_capacity(selected.len());
-    for selected_device in selected {
-        let device = account_devices
-            .iter()
-            .find(|device| {
-                device
-                    .device_key
-                    .eq_ignore_ascii_case(&selected_device.device_key)
-            })
-            .expect("selected device came from account list");
-        let mut prepared =
-            crate::config::prepare_config_device(&client, device, true, false).await?;
-        prepared.lan_ip = selected_device.lan_ip;
-        prepared.ble_address = selected_device.ble_address;
-        prepared.ble_enabled = selected_device.ble_enabled;
-        prepared.controls = selected_device.controls;
-        configured.push(prepared);
-    }
-    let mut config = existing;
-    config.email = Some(email);
-    config.password = Some(password);
-    config.region = match resolved_region(cli, Some(&config)) {
-        Region::US => ConfigRegion::Na,
-        Region::EU => ConfigRegion::Eu,
-        Region::CN => ConfigRegion::Cn,
-    };
-    config.devices = configured;
+    let mut poll_interval = None;
+    let mut low_battery_threshold = None;
     if !auto {
         let poll = prompt_line(&format!(
             "Poll interval in seconds [{}]: ",
-            config.poll_interval
+            existing.poll_interval
         ))?;
         if !poll.trim().is_empty() {
-            config.poll_interval = poll.trim().parse().map_err(|_| {
+            poll_interval = Some(poll.trim().parse().map_err(|_| {
                 PecronError::InvalidInput("poll interval must be a whole number of seconds".into())
-            })?;
+            })?);
         }
         let threshold = prompt_line("Low-battery warning threshold percent [20]: ")?;
         if !threshold.trim().is_empty() {
-            config.alerts.low_battery_percent = Some(threshold.trim().parse().map_err(|_| {
+            low_battery_threshold = Some(threshold.trim().parse().map_err(|_| {
                 PecronError::InvalidInput("battery threshold must be from 0 to 100".into())
             })?);
-        } else if config.alerts.low_battery_percent.is_none() {
-            config.alerts.low_battery_percent = Some(20);
         }
     }
-    let store = config_store(cli)?;
-    store.save(&config)?;
+    let region = resolved_region(cli, Some(&existing));
+    let config = prepare_setup_config(
+        &client,
+        existing,
+        SetupConfigOptions {
+            email,
+            password,
+            region,
+            account_devices: &account_devices,
+            selected_device_keys: &keys,
+            poll_interval,
+            low_battery_threshold,
+        },
+    )
+    .await?;
+    let store = save_setup_config(cli, &config)?;
     if cli.json {
         print_json(
             &json!({"saved": true, "path": store.path(), "device_count": config.devices.len()}),
@@ -741,6 +721,87 @@ async fn run_setup(cli: &Cli, auto: bool) -> Result<()> {
         println!("Local auth keys and credentials are stored with owner-only permissions.");
     }
     Ok(())
+}
+
+async fn prepare_setup_config(
+    client: &CloudClient,
+    mut config: AppConfig,
+    options: SetupConfigOptions<'_>,
+) -> Result<AppConfig> {
+    let selected = crate::config::select_bound_devices(
+        options.account_devices,
+        options.selected_device_keys,
+        &config.devices,
+    )?;
+    let mut configured = Vec::with_capacity(selected.len());
+    for selected_device in selected {
+        let device = options
+            .account_devices
+            .iter()
+            .find(|device| {
+                device
+                    .device_key
+                    .eq_ignore_ascii_case(&selected_device.device_key)
+            })
+            .expect("selected device came from account list");
+        let mut prepared =
+            crate::config::prepare_config_device(client, device, true, false).await?;
+        prepared.lan_ip = selected_device.lan_ip;
+        prepared.ble_address = selected_device.ble_address;
+        prepared.ble_enabled = selected_device.ble_enabled;
+        prepared.controls = selected_device.controls;
+        configured.push(prepared);
+    }
+    config.email = Some(options.email);
+    config.password = Some(options.password);
+    config.region = match options.region {
+        Region::US => ConfigRegion::Na,
+        Region::EU => ConfigRegion::Eu,
+        Region::CN => ConfigRegion::Cn,
+    };
+    config.devices = configured;
+    if let Some(poll_interval) = options.poll_interval {
+        config.poll_interval = poll_interval;
+    }
+    if let Some(threshold) = options.low_battery_threshold {
+        config.alerts.low_battery_percent = Some(threshold);
+    } else if config.alerts.low_battery_percent.is_none() {
+        config.alerts.low_battery_percent = Some(20);
+    }
+    Ok(config)
+}
+
+struct SetupConfigOptions<'a> {
+    email: String,
+    password: crate::SecretString,
+    region: Region,
+    account_devices: &'a [Device],
+    selected_device_keys: &'a [String],
+    poll_interval: Option<u64>,
+    low_battery_threshold: Option<u8>,
+}
+
+fn save_setup_config(cli: &Cli, config: &AppConfig) -> Result<ConfigStore> {
+    let store = config_store(cli)?;
+    store.save(config)?;
+    Ok(store)
+}
+
+fn setup_device_selection(account_devices: &[Device], answer: &str) -> Vec<String> {
+    let selected = answer
+        .split(',')
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if selected.is_empty() {
+        account_devices
+            .iter()
+            .map(|device| device.device_key.clone())
+            .collect()
+    } else {
+        selected
+    }
 }
 
 #[derive(Clone)]
@@ -966,7 +1027,10 @@ async fn run_diagnostics(cli: &Cli) -> Result<()> {
         run_monitor_mode(cli, false, false, false, None)
             .await
             .ok()
-            .flatten()
+            .and_then(|outcome| match outcome {
+                MonitorRunOutcome::Complete(snapshot) => snapshot,
+                MonitorRunOutcome::Reconfigure => None,
+            })
     } else {
         None
     };
@@ -1418,13 +1482,196 @@ async fn run_monitor(cli: &Cli, watch_mode: bool) -> Result<()> {
         .map(|_| ())
 }
 
+#[cfg(feature = "tui")]
+enum TuiSetupOutcome {
+    Saved,
+    Cancelled,
+}
+
+#[cfg(feature = "tui")]
+fn tui_setup_required(force_setup: bool, has_configured_devices: bool) -> bool {
+    force_setup || !has_configured_devices
+}
+
+#[cfg(feature = "tui")]
+fn continue_to_dashboard_after_setup(
+    outcome: TuiSetupOutcome,
+    has_configured_devices: bool,
+) -> bool {
+    matches!(outcome, TuiSetupOutcome::Saved) || has_configured_devices
+}
+
+#[cfg(feature = "tui")]
+async fn run_tui_setup(cli: &Cli) -> Result<TuiSetupOutcome> {
+    let existing = load_config_optional(cli)?.unwrap_or_default();
+    let mut email = cli
+        .email
+        .clone()
+        .or_else(|| existing.email.clone())
+        .unwrap_or_default();
+    let mut password = cli
+        .password
+        .as_ref()
+        .filter(|password| !password.0.is_empty())
+        .map(|password| crate::SecretString::new(password.0.clone()))
+        .or_else(|| existing.password.clone());
+    let mut region = resolved_region(cli, Some(&existing));
+
+    loop {
+        let Some(credentials) = crate::tui::run_setup_credentials(
+            email.clone(),
+            password.clone(),
+            region,
+            cli.region.is_none(),
+        )
+        .await?
+        else {
+            return Ok(TuiSetupOutcome::Cancelled);
+        };
+        email = credentials.email.clone();
+        password = Some(credentials.password.clone());
+        region = credentials.region;
+
+        let account_result = crate::tui::with_setup_progress(
+            "Signing in and loading account-bound devices",
+            async {
+                let client =
+                    login_setup_account(region, &credentials.email, &credentials.password).await?;
+                let devices = setup_account_devices(&client).await?;
+                Ok((client, devices))
+            },
+        )
+        .await;
+        let (client, account_devices) = match account_result {
+            Ok(account) => account,
+            Err(PecronError::DeviceNotFound(_)) => {
+                if !crate::tui::show_setup_message(
+                    "No bound devices found",
+                    "This account has no Pecron devices to configure yet.",
+                    "check again",
+                )
+                .await?
+                {
+                    return Ok(TuiSetupOutcome::Cancelled);
+                }
+                continue;
+            }
+            Err(_) => {
+                if !crate::tui::show_setup_message(
+                    "Could not connect to the account",
+                    "Sign-in or device discovery failed. Check the region, credentials, and connection, then retry.",
+                    "retry",
+                )
+                .await?
+                {
+                    return Ok(TuiSetupOutcome::Cancelled);
+                }
+                continue;
+            }
+        };
+        let Some(selected_device_keys) =
+            crate::tui::run_setup_device_selection(account_devices.clone()).await?
+        else {
+            return Ok(TuiSetupOutcome::Cancelled);
+        };
+        let config = match crate::tui::with_setup_progress(
+            "Fetching device metadata and local access keys",
+            prepare_setup_config(
+                &client,
+                existing.clone(),
+                SetupConfigOptions {
+                    email: credentials.email,
+                    password: credentials.password,
+                    region,
+                    account_devices: &account_devices,
+                    selected_device_keys: &selected_device_keys,
+                    poll_interval: None,
+                    low_battery_threshold: None,
+                },
+            ),
+        )
+        .await
+        {
+            Ok(config) => config,
+            Err(_) => {
+                if !crate::tui::show_setup_message(
+                    "Device setup failed",
+                    "Device metadata or local access keys could not be prepared. No configuration was saved.",
+                    "retry",
+                )
+                .await?
+                {
+                    return Ok(TuiSetupOutcome::Cancelled);
+                }
+                continue;
+            }
+        };
+        let store = match crate::tui::with_setup_progress(
+            "Saving the configuration with owner-only file permissions",
+            async { save_setup_config(cli, &config) },
+        )
+        .await
+        {
+            Ok(store) => store,
+            Err(_) => {
+                if !crate::tui::show_setup_message(
+                    "Could not save configuration",
+                    "The configuration could not be saved securely. Check the config directory and retry.",
+                    "retry",
+                )
+                .await?
+                {
+                    return Ok(TuiSetupOutcome::Cancelled);
+                }
+                continue;
+            }
+        };
+        let _ = crate::tui::show_setup_message(
+            "Setup complete",
+            &format!(
+                "Saved {} device(s) to {}. The live dashboard will start next.",
+                config.devices.len(),
+                store.path().display()
+            ),
+            "continue",
+        )
+        .await?;
+        return Ok(TuiSetupOutcome::Saved);
+    }
+}
+
+enum MonitorRunOutcome {
+    Complete(Option<MonitorSnapshot>),
+    Reconfigure,
+}
+
+#[cfg(feature = "tui")]
+async fn run_tui_command(cli: &Cli, force_setup: bool, refresh_seconds: Option<u64>) -> Result<()> {
+    let mut setup_requested = force_setup;
+    loop {
+        let config = load_config_optional(cli)?;
+        let has_configured_devices = config
+            .as_ref()
+            .is_some_and(|config| !config.devices.is_empty());
+        if tui_setup_required(setup_requested, has_configured_devices)
+            && !continue_to_dashboard_after_setup(run_tui_setup(cli).await?, has_configured_devices)
+        {
+            return Ok(());
+        }
+        match run_monitor_mode(cli, true, false, true, refresh_seconds).await? {
+            MonitorRunOutcome::Complete(_) => return Ok(()),
+            MonitorRunOutcome::Reconfigure => setup_requested = true,
+        }
+    }
+}
+
 async fn run_monitor_mode(
     cli: &Cli,
     watch_mode: bool,
     emit_output: bool,
     tui_mode: bool,
     refresh_seconds: Option<u64>,
-) -> Result<Option<MonitorSnapshot>> {
+) -> Result<MonitorRunOutcome> {
     let config = load_config_optional(cli)?;
     let mode = resolved_mode(cli, config.as_ref());
     let credentials_available = has_cloud_credentials(cli, config.as_ref());
@@ -1646,7 +1893,10 @@ async fn run_monitor_mode(
                     .unwrap_or(20),
             )
             .await
-            .map(|()| None)
+            .map(|exit| match exit {
+                crate::tui::TuiExit::Quit => MonitorRunOutcome::Complete(None),
+                crate::tui::TuiExit::Reconfigure => MonitorRunOutcome::Reconfigure,
+            })
         }
         #[cfg(not(feature = "tui"))]
         {
@@ -1658,7 +1908,7 @@ async fn run_monitor_mode(
     } else if watch_mode {
         run_monitor_stream(monitor, &mut alerts, cli.json, emit_output)
             .await
-            .map(|()| None)
+            .map(|()| MonitorRunOutcome::Complete(None))
     } else {
         match monitor.status_once().await {
             Ok(snapshot) => {
@@ -1666,7 +1916,7 @@ async fn run_monitor_mode(
                     deliver_snapshot_alerts(&mut alerts, &snapshot).await;
                     print_snapshot(&snapshot, cli.json)?;
                 }
-                Ok(Some(snapshot))
+                Ok(MonitorRunOutcome::Complete(Some(snapshot)))
             }
             Err(error) => Err(error),
         }
@@ -1762,7 +2012,7 @@ async fn run_monitor_tui_stream(
     alerts: AlertManager,
     refresh_interval: Duration,
     low_battery_threshold: u8,
-) -> Result<()> {
+) -> Result<crate::tui::TuiExit> {
     let (shutdown, monitor_shutdown) = tokio::sync::watch::channel(false);
     let (monitor_sender, mut monitor_receiver) = tokio::sync::mpsc::channel(2);
     let (controls, control_receiver) = tokio::sync::mpsc::channel(4);
@@ -1802,10 +2052,10 @@ async fn run_monitor_tui_stream(
     let monitor_result = monitor_task
         .await
         .map_err(|_| PecronError::Transport("dashboard monitor task failed".into()));
-    ui_result?;
+    let exit = ui_result?;
     alert_result?;
     monitor_result??;
-    Ok(())
+    Ok(exit)
 }
 
 async fn deliver_snapshot_alerts(alerts: &mut AlertManager, snapshot: &MonitorSnapshot) {
@@ -1943,18 +2193,30 @@ async fn connect_with_credentials(cli: &Cli) -> Result<(CloudClient, String, cra
             "email and password are required".into(),
         ));
     }
-    let mut client = match CloudClient::new(region) {
-        Ok(client) => client,
-        Err(error) => {
-            password.zeroize();
-            return Err(error);
-        }
-    };
-    let login_result = client.login(email.trim(), &password).await;
     let saved_password = crate::SecretString::new(password.clone());
     password.zeroize();
-    login_result?;
+    let client = login_setup_account(region, email.trim(), &saved_password).await?;
     Ok((client, email, saved_password))
+}
+
+async fn login_setup_account(
+    region: Region,
+    email: &str,
+    password: &crate::SecretString,
+) -> Result<CloudClient> {
+    let mut client = CloudClient::new(region)?;
+    client.login(email, password.expose_secret()).await?;
+    Ok(client)
+}
+
+async fn setup_account_devices(client: &CloudClient) -> Result<Vec<Device>> {
+    let devices = client.get_devices().await?;
+    if devices.is_empty() {
+        return Err(PecronError::DeviceNotFound(
+            "the account has no bound Pecron devices".into(),
+        ));
+    }
+    Ok(devices)
 }
 
 fn prompt_line(prompt: &str) -> Result<String> {
@@ -2110,7 +2372,7 @@ mod baseline {
 
     use super::{
         Cli, Command, SecretArg, device_summary, filter_devices, parse_property_value,
-        safe_raw_output, select_one_device, status_summary, validate_set,
+        safe_raw_output, select_one_device, setup_device_selection, status_summary, validate_set,
     };
     use crate::{Device, DeviceProperties, PecronError, PropertyValue};
 
@@ -2142,6 +2404,56 @@ mod baseline {
         ] {
             Cli::try_parse_from(args).unwrap();
         }
+        #[cfg(feature = "tui")]
+        Cli::try_parse_from(["pecron", "tui", "--setup"]).unwrap();
+    }
+
+    #[test]
+    fn setup_blank_device_selection_defaults_to_all_bound_devices() {
+        let devices = vec![
+            Device {
+                device_key: "AA11".into(),
+                ..Device::default()
+            },
+            Device {
+                device_key: "BB22".into(),
+                ..Device::default()
+            },
+        ];
+
+        assert_eq!(
+            setup_device_selection(&devices, ""),
+            vec!["AA11".to_owned(), "BB22".to_owned()]
+        );
+        assert_eq!(
+            setup_device_selection(&devices, " , "),
+            vec!["AA11".to_owned(), "BB22".to_owned()]
+        );
+        assert_eq!(
+            setup_device_selection(&devices, " BB22 "),
+            vec!["BB22".to_owned()]
+        );
+        assert!(setup_device_selection(&[], "").is_empty());
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn tui_setup_lifecycle_policy_handles_first_run_cancel_and_preserved_config() {
+        assert!(super::tui_setup_required(false, false));
+        assert!(super::tui_setup_required(true, true));
+        assert!(!super::tui_setup_required(false, true));
+        assert!(super::continue_to_dashboard_after_setup(
+            super::TuiSetupOutcome::Saved,
+            false
+        ));
+        assert!(super::continue_to_dashboard_after_setup(
+            super::TuiSetupOutcome::Cancelled,
+            true
+        ));
+        assert!(!super::continue_to_dashboard_after_setup(
+            super::TuiSetupOutcome::Cancelled,
+            false
+        ));
     }
 
     #[test]
@@ -2306,5 +2618,200 @@ mod baseline {
                 ..
             })
         ));
+    }
+}
+
+#[cfg(test)]
+mod setup_workflow_tests {
+    use std::{fs, io, net::SocketAddr};
+
+    use clap::Parser;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        task::JoinHandle,
+    };
+    use url::Url;
+
+    use super::{
+        Cli, SetupConfigOptions, prepare_setup_config, save_setup_config, setup_account_devices,
+    };
+    use crate::{
+        AppConfig, ConfigDevice, ConfigRegion, Device, Region, SecretString,
+        cloud_auth::CloudClient,
+    };
+
+    async fn read_request(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        loop {
+            let count = stream.read(&mut chunk).await?;
+            if count == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..count]);
+            if let Some(header_end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&bytes[..header_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if bytes.len() >= header_end + 4 + content_length {
+                    break;
+                }
+            }
+        }
+        Ok(bytes)
+    }
+
+    async fn mock_api(responses: Vec<&'static str>) -> (Url, JoinHandle<Vec<Vec<u8>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address: SocketAddr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for body in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                requests.push(read_request(&mut stream).await.unwrap());
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+            requests
+        });
+        (Url::parse(&format!("http://{address}")).unwrap(), task)
+    }
+
+    #[tokio::test]
+    async fn setup_workflow_reports_accounts_without_bound_devices() {
+        let (endpoint, server) = mock_api(vec![r#"{"code":200,"data":[]}"#]).await;
+        let mut client = CloudClient::with_test_endpoint(Region::US, endpoint);
+        client.set_test_access_token("synthetic-access-token");
+        let error = setup_account_devices(&client).await.unwrap_err();
+        assert!(matches!(error, crate::PecronError::DeviceNotFound(_)));
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            String::from_utf8_lossy(&requests[0])
+                .starts_with("GET /v2/binding/enduserapi/userDeviceList")
+        );
+    }
+
+    #[tokio::test]
+    async fn setup_workflow_fetches_only_selected_bound_device_and_preserves_local_settings() {
+        let (endpoint, server) = mock_api(vec![
+            r#"{"code":200,"data":{"properties":[{"code":"battery_percentage","name":"Battery","dataType":"INT","subType":"R"}]}}"#,
+            r#"{"code":200,"data":{"authKey":"MDEyMzQ1Njc4OWFiY2RlZg=="}}"#,
+        ])
+        .await;
+        let mut client = CloudClient::with_test_endpoint(Region::US, endpoint);
+        client.set_test_access_token("synthetic-access-token");
+
+        let account_devices = vec![
+            Device {
+                device_name: "Cabin E300".into(),
+                product_key: "PK-ONE".into(),
+                device_key: "DK-ONE".into(),
+                ..Device::default()
+            },
+            Device {
+                device_name: "Workshop E300".into(),
+                product_key: "PK-TWO".into(),
+                device_key: "DK-TWO".into(),
+                ..Device::default()
+            },
+        ];
+        let existing = AppConfig {
+            devices: vec![ConfigDevice {
+                product_key: "PK-ONE".into(),
+                device_key: "DK-ONE".into(),
+                name: "Cabin E300".into(),
+                auth_key: Some(SecretString::new("MDEyMzQ1Njc4OWFiY2RlZg==")),
+                lan_ip: Some("192.168.1.45".parse().unwrap()),
+                ble_address: Some("AA:BB:CC:DD:EE:FF".into()),
+                ble_enabled: true,
+                controls: Some(serde_json::json!({"ac_switch_hm": "override"})),
+                ..ConfigDevice::default()
+            }],
+            poll_interval: 83,
+            ..AppConfig::default()
+        };
+
+        let configured = prepare_setup_config(
+            &client,
+            existing,
+            SetupConfigOptions {
+                email: "synthetic@example.invalid".into(),
+                password: SecretString::new("synthetic-password"),
+                region: Region::EU,
+                account_devices: &account_devices,
+                selected_device_keys: &["DK-ONE".into()],
+                poll_interval: None,
+                low_battery_threshold: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(configured.region, ConfigRegion::Eu);
+        assert_eq!(configured.poll_interval, 83);
+        assert_eq!(configured.alerts.low_battery_percent, Some(20));
+        assert_eq!(configured.devices.len(), 1);
+        let device = &configured.devices[0];
+        assert_eq!(device.device_key, "DK-ONE");
+        assert_eq!(device.lan_ip.unwrap().to_string(), "192.168.1.45");
+        assert_eq!(device.ble_address.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
+        assert!(device.ble_enabled);
+        assert_eq!(
+            device.controls,
+            Some(serde_json::json!({"ac_switch_hm": "override"}))
+        );
+        assert_eq!(
+            device.auth_key.as_ref().unwrap().expose_secret(),
+            "MDEyMzQ1Njc4OWFiY2RlZg=="
+        );
+        assert_eq!(device.tsl_cache.as_ref().unwrap().len(), 1);
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 2);
+        let captured = requests
+            .iter()
+            .map(|request| String::from_utf8_lossy(request).to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        assert!(captured[0].starts_with("get /v2/binding/enduserapi/producttsl?"));
+        assert!(captured[0].contains("pk=pk-one"));
+        assert!(captured[1].starts_with("post /v2/binding/enduserapi/getauthkey"));
+        assert!(captured[1].contains("dk=dk-one"));
+        assert!(captured.iter().all(|request| !request.contains("pk-two")));
+
+        let config_dir =
+            std::env::temp_dir().join(format!("pecron-setup-workflow-{}", std::process::id()));
+        fs::create_dir_all(&config_dir).unwrap();
+        let config_path = config_dir.join("config.yaml");
+        let cli =
+            Cli::try_parse_from(["pecron", "--config", config_path.to_str().unwrap(), "setup"])
+                .unwrap();
+        let store = save_setup_config(&cli, &configured).unwrap();
+        let saved = store.load().unwrap();
+        assert_eq!(saved.devices.len(), 1);
+        assert_eq!(saved.devices[0].device_key, "DK-ONE");
+        assert_eq!(
+            saved.password.as_ref().unwrap().expose_secret(),
+            "synthetic-password"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&config_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        fs::remove_dir_all(config_dir).unwrap();
     }
 }

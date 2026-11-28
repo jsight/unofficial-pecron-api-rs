@@ -34,7 +34,8 @@ Credentials come from `PECRON_EMAIL` and `PECRON_PASSWORD`, explicit flags, a
 saved config, or hidden interactive prompts. Prefer the environment or prompt
 over `--password`, which can be visible in a process list. `setup` selects
 account-bound devices and stores credentials and local auth keys in an
-owner-only config file. `config show` redacts secret fields. The default config
+owner-only config file; pressing Enter at the device-selection prompt keeps
+all bound devices selected. `config show` redacts secret fields. The default config
 path is `~/.config/pecron-monitor/config.yaml` (or the platform config path),
 and `--config` or `PECRON_CONFIG` can override it.
 
@@ -72,14 +73,18 @@ The optional Ratatui dashboard is enabled with `--features tui`:
 ```sh
 cargo run --features tui --bin pecron -- tui
 cargo run --features tui --bin pecron -- tui --refresh-seconds 70
+cargo run --features tui --bin pecron -- tui --setup
 ```
 
 It provides device navigation, battery/power/freshness cards, details, source
 diagnostics, and raw telemetry. `p` pauses or resumes actual monitor polling;
-`r` requests an immediate poll through the configured sources. The dashboard
-is read-only, shows text labels as well as color, and accepts `?` for its
-keyboard guide. `tui` is opt-in; library-only builds can disable default
-features and omit the optional terminal dependencies.
+`r` requests an immediate poll through the configured sources. On first run,
+the TUI opens its setup wizard before the dashboard; press `s` in the dashboard
+to reconfigure. All account-bound devices are selected by default, and `Space`
+toggles an individual device. Password input is masked. The dashboard is
+read-only, shows text labels as well as color, and accepts `?` for its keyboard
+guide. `tui` is opt-in; library-only builds can disable default features and
+omit the optional terminal dependencies.
 
 ## Home Assistant app
 

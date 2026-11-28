@@ -4,7 +4,7 @@
 //! rendering are deterministic for a supplied snapshot and clock value, so
 //! the UI can be tested without a terminal or device.
 
-use std::{io, io::IsTerminal, time::Duration};
+use std::{future::Future, io, io::IsTerminal, time::Duration};
 
 use crossterm::{
     event::{Event, EventStream, KeyCode, KeyEventKind},
@@ -23,8 +23,10 @@ use ratatui::{
 use tokio::sync::mpsc;
 
 use crate::{
-    MonitorControl, MonitorQuality, MonitorSnapshot, PecronError, Result, monitor::DeviceStatus,
+    Device, MonitorControl, MonitorQuality, MonitorSnapshot, PecronError, Region, Result,
+    SecretString, monitor::DeviceStatus,
 };
+use zeroize::Zeroize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -38,7 +40,15 @@ enum View {
 enum TuiAction {
     Continue,
     Exit,
+    Reconfigure,
     Control(MonitorControl),
+}
+
+/// Result requested by the operator from the live dashboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TuiExit {
+    Quit,
+    Reconfigure,
 }
 
 /// All state needed to draw a stable dashboard frame.
@@ -97,6 +107,7 @@ impl TuiState {
         }
         match key {
             KeyCode::Char('q') | KeyCode::Esc => TuiAction::Exit,
+            KeyCode::Char('s') => TuiAction::Reconfigure,
             KeyCode::Char('?') | KeyCode::F(1) => {
                 self.show_help = true;
                 TuiAction::Continue
@@ -719,6 +730,8 @@ impl TuiState {
                 Span::raw(" pause · "),
                 Span::styled("r", bold()),
                 Span::raw(" poll · "),
+                Span::styled("s", bold()),
+                Span::raw(" setup · "),
                 Span::styled("?", bold()),
                 Span::raw(" help · "),
                 Span::styled("q", bold()),
@@ -735,6 +748,8 @@ impl TuiState {
                 Span::raw("pause  "),
                 Span::styled("r ", bold()),
                 Span::raw("poll now  "),
+                Span::styled("s ", bold()),
+                Span::raw("setup  "),
                 Span::styled("? ", bold()),
                 Span::raw("help  "),
                 Span::styled("q ", bold()),
@@ -752,7 +767,8 @@ impl TuiState {
 
     fn render_help(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
         let popup = if area.width < 72 {
-            centered_rect(90, 88, area)
+            // Keep the full keyboard guide visible on short terminals too.
+            centered_rect(90, 100, area)
         } else {
             centered_rect(70, 72, area)
         };
@@ -769,6 +785,7 @@ impl TuiState {
                 Line::from("Tab              Cycle through dashboard views"),
                 Line::from("p                Pause or resume monitor polling"),
                 Line::from("r                Poll now and retry configured sources"),
+                Line::from("s                Reconfigure the account and device list"),
                 Line::from("q or Esc         Exit the dashboard"),
                 Line::from(""),
                 Line::from("This view is read-only. Use `pecron set` for explicit controls."),
@@ -822,7 +839,7 @@ pub(crate) async fn run_terminal(
     controls: mpsc::Sender<MonitorControl>,
     refresh_interval: Duration,
     low_battery_threshold: u8,
-) -> Result<()> {
+) -> Result<TuiExit> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(PecronError::InvalidInput(
             "the live dashboard requires an interactive terminal".into(),
@@ -839,6 +856,7 @@ pub(crate) async fn run_terminal(
     let mut state = TuiState::new(refresh_interval, low_battery_threshold);
     let mut clock_tick = tokio::time::interval(Duration::from_secs(1));
     let mut notices_open = true;
+    let mut exit = TuiExit::Quit;
 
     loop {
         terminal
@@ -863,6 +881,10 @@ pub(crate) async fn run_terminal(
                     match state.handle_key(key.code) {
                         TuiAction::Continue => {}
                         TuiAction::Exit => break,
+                        TuiAction::Reconfigure => {
+                            exit = TuiExit::Reconfigure;
+                            break;
+                        }
                         TuiAction::Control(command) => controls.send(command).await.map_err(|_| {
                             PecronError::Transport("monitor control channel closed".into())
                         })?,
@@ -876,7 +898,7 @@ pub(crate) async fn run_terminal(
         }
     }
     terminal.show_cursor().map_err(terminal_error)?;
-    Ok(())
+    Ok(exit)
 }
 
 struct TerminalRestore;
@@ -957,6 +979,521 @@ fn unix_time_ms() -> u64 {
         .unwrap_or_default()
         .as_millis()
         .min(u128::from(u64::MAX)) as u64
+}
+
+pub(crate) struct SetupCredentials {
+    pub(crate) email: String,
+    pub(crate) password: SecretString,
+    pub(crate) region: Region,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetupField {
+    Email,
+    Password,
+    Region,
+}
+
+struct SetupCredentialsState {
+    email: String,
+    password: String,
+    region: Region,
+    region_editable: bool,
+    focus: SetupField,
+    message: String,
+}
+
+impl Drop for SetupCredentialsState {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
+}
+
+impl SetupCredentialsState {
+    fn new(
+        email: String,
+        password: Option<SecretString>,
+        region: Region,
+        region_editable: bool,
+    ) -> Self {
+        Self {
+            email,
+            password: password
+                .map_or_else(String::new, |password| password.expose_secret().to_owned()),
+            region,
+            region_editable,
+            focus: SetupField::Email,
+            message: if region_editable {
+                "Tab changes field · ←/→ changes region · Enter continues · Esc cancels".into()
+            } else {
+                "Region is fixed by --region · Tab changes field · Enter continues · Esc cancels"
+                    .into()
+            },
+        }
+    }
+
+    fn handle_key(&mut self, key: KeyCode) -> SetupCredentialsAction {
+        match key {
+            KeyCode::Esc => SetupCredentialsAction::Cancel,
+            KeyCode::Tab | KeyCode::Down => {
+                self.focus = match self.focus {
+                    SetupField::Email => SetupField::Password,
+                    SetupField::Password => SetupField::Region,
+                    SetupField::Region => SetupField::Email,
+                };
+                SetupCredentialsAction::Continue
+            }
+            KeyCode::BackTab | KeyCode::Up => {
+                self.focus = match self.focus {
+                    SetupField::Email => SetupField::Region,
+                    SetupField::Password => SetupField::Email,
+                    SetupField::Region => SetupField::Password,
+                };
+                SetupCredentialsAction::Continue
+            }
+            KeyCode::Left if self.focus == SetupField::Region && self.region_editable => {
+                self.region = match self.region {
+                    Region::US => Region::CN,
+                    Region::EU => Region::US,
+                    Region::CN => Region::EU,
+                };
+                SetupCredentialsAction::Continue
+            }
+            KeyCode::Right | KeyCode::Char(' ')
+                if self.focus == SetupField::Region && self.region_editable =>
+            {
+                self.region = match self.region {
+                    Region::US => Region::EU,
+                    Region::EU => Region::CN,
+                    Region::CN => Region::US,
+                };
+                SetupCredentialsAction::Continue
+            }
+            KeyCode::Backspace => {
+                match self.focus {
+                    SetupField::Email => {
+                        self.email.pop();
+                    }
+                    SetupField::Password => {
+                        self.password.pop();
+                    }
+                    SetupField::Region => {}
+                }
+                SetupCredentialsAction::Continue
+            }
+            KeyCode::Char(value) => {
+                match self.focus {
+                    SetupField::Email => self.email.push(value),
+                    SetupField::Password => self.password.push(value),
+                    SetupField::Region => {}
+                }
+                SetupCredentialsAction::Continue
+            }
+            KeyCode::Enter => {
+                if self.email.trim().is_empty() || self.password.is_empty() {
+                    self.message = "Enter both an email and password to continue".into();
+                    SetupCredentialsAction::Continue
+                } else {
+                    SetupCredentialsAction::Submit
+                }
+            }
+            _ => SetupCredentialsAction::Continue,
+        }
+    }
+
+    fn take_credentials(&mut self) -> SetupCredentials {
+        SetupCredentials {
+            email: self.email.trim().to_owned(),
+            password: SecretString::new(std::mem::take(&mut self.password)),
+            region: self.region,
+        }
+    }
+
+    fn render(&self, frame: &mut ratatui::Frame<'_>) {
+        let area = frame.area();
+        let popup = centered_rect(80, 72, area);
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .margin(1)
+            .constraints([
+                Constraint::Length(3),
+                Constraint::Length(3),
+                Constraint::Length(3),
+                Constraint::Length(3),
+                Constraint::Min(2),
+            ])
+            .split(popup);
+        frame.render_widget(Clear, popup);
+        frame.render_widget(
+            Paragraph::new("Connect your Pecron account to load its bound devices.")
+                .block(
+                    Block::default()
+                        .title(" Setup · Account ")
+                        .borders(Borders::ALL),
+                )
+                .alignment(Alignment::Center),
+            chunks[0],
+        );
+        frame.render_widget(
+            Paragraph::new(self.email.as_str()).block(
+                Block::default()
+                    .title(" Email ")
+                    .borders(Borders::ALL)
+                    .border_style(field_style(self.focus == SetupField::Email)),
+            ),
+            chunks[1],
+        );
+        let masked = "•".repeat(self.password.chars().count());
+        frame.render_widget(
+            Paragraph::new(masked).block(
+                Block::default()
+                    .title(" Password ")
+                    .borders(Borders::ALL)
+                    .border_style(field_style(self.focus == SetupField::Password)),
+            ),
+            chunks[2],
+        );
+        let region_title = if self.region_editable {
+            " Region (←/→) "
+        } else {
+            " Region (fixed) "
+        };
+        frame.render_widget(
+            Paragraph::new(region_name(self.region)).block(
+                Block::default()
+                    .title(region_title)
+                    .borders(Borders::ALL)
+                    .border_style(field_style(self.focus == SetupField::Region)),
+            ),
+            chunks[3],
+        );
+        frame.render_widget(
+            Paragraph::new(self.message.as_str())
+                .alignment(Alignment::Center)
+                .wrap(Wrap { trim: true }),
+            chunks[4],
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetupCredentialsAction {
+    Continue,
+    Submit,
+    Cancel,
+}
+
+/// Collect cloud credentials inside the terminal UI. Password input is masked
+/// and moved into a redacted, zeroizing secret wrapper on submission.
+pub(crate) async fn run_setup_credentials(
+    email: String,
+    password: Option<SecretString>,
+    region: Region,
+    region_editable: bool,
+) -> Result<Option<SetupCredentials>> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(PecronError::InvalidInput(
+            "the setup wizard requires an interactive terminal".into(),
+        ));
+    }
+    enable_raw_mode().map_err(terminal_error)?;
+    let _restore = TerminalRestore;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen, crossterm::cursor::Hide).map_err(terminal_error)?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(stdout)).map_err(terminal_error)?;
+    let mut events = EventStream::new();
+    let mut state = SetupCredentialsState::new(email, password, region, region_editable);
+    let result = loop {
+        terminal
+            .draw(|frame| state.render(frame))
+            .map_err(terminal_error)?;
+        match events.next().await {
+            Some(Ok(Event::Key(key)))
+                if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+            {
+                match state.handle_key(key.code) {
+                    SetupCredentialsAction::Continue => {}
+                    SetupCredentialsAction::Cancel => break None,
+                    SetupCredentialsAction::Submit => break Some(state.take_credentials()),
+                }
+            }
+            Some(Ok(Event::Resize(_, _))) | Some(Ok(_)) => {}
+            Some(Err(error)) => return Err(terminal_error(error)),
+            None => break None,
+        }
+    };
+    terminal.show_cursor().map_err(terminal_error)?;
+    Ok(result)
+}
+
+struct SetupDeviceSelectionState {
+    devices: Vec<Device>,
+    selected: Vec<bool>,
+    focus: usize,
+    message: String,
+}
+
+impl SetupDeviceSelectionState {
+    fn new(devices: Vec<Device>) -> Self {
+        let selected = vec![true; devices.len()];
+        Self {
+            devices,
+            selected,
+            focus: 0,
+            message:
+                "All bound devices are selected. Space toggles; a selects all; n selects none."
+                    .into(),
+        }
+    }
+
+    fn handle_key(&mut self, key: KeyCode) -> SetupDeviceAction {
+        match key {
+            KeyCode::Esc | KeyCode::Char('q') => SetupDeviceAction::Cancel,
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.focus = self.focus.saturating_sub(1);
+                SetupDeviceAction::Continue
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.focus = (self.focus + 1).min(self.devices.len().saturating_sub(1));
+                SetupDeviceAction::Continue
+            }
+            KeyCode::Char(' ') if !self.devices.is_empty() => {
+                self.selected[self.focus] = !self.selected[self.focus];
+                SetupDeviceAction::Continue
+            }
+            KeyCode::Char('a') => {
+                self.selected.fill(true);
+                SetupDeviceAction::Continue
+            }
+            KeyCode::Char('n') => {
+                self.selected.fill(false);
+                SetupDeviceAction::Continue
+            }
+            KeyCode::Enter => {
+                let keys = self
+                    .devices
+                    .iter()
+                    .zip(&self.selected)
+                    .filter(|(_, selected)| **selected)
+                    .map(|(device, _)| device.device_key.clone())
+                    .collect::<Vec<_>>();
+                if keys.is_empty() {
+                    self.message = "Select at least one bound device to continue".into();
+                    SetupDeviceAction::Continue
+                } else {
+                    SetupDeviceAction::Submit(keys)
+                }
+            }
+            _ => SetupDeviceAction::Continue,
+        }
+    }
+
+    fn render(&self, frame: &mut ratatui::Frame<'_>) {
+        let area = frame.area();
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(5), Constraint::Length(3)])
+            .split(area);
+        let items = self
+            .devices
+            .iter()
+            .zip(&self.selected)
+            .map(|(device, selected)| {
+                let mark = if *selected { "[x]" } else { "[ ]" };
+                ListItem::new(format!(
+                    "{mark} {} — {} ({})",
+                    device.device_name, device.product_name, device.device_key
+                ))
+            })
+            .collect::<Vec<_>>();
+        let mut state = ListState::default();
+        state.select(Some(self.focus));
+        frame.render_stateful_widget(
+            List::new(items)
+                .block(
+                    Block::default()
+                        .title(" Setup · Devices ")
+                        .borders(Borders::ALL),
+                )
+                .highlight_style(
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                )
+                .highlight_symbol("▶ "),
+            chunks[0],
+            &mut state,
+        );
+        frame.render_widget(
+            Paragraph::new(format!(
+                "{} · {}",
+                self.message,
+                self.selected.iter().filter(|v| **v).count()
+            ))
+            .block(Block::default().borders(Borders::ALL))
+            .wrap(Wrap { trim: true }),
+            chunks[1],
+        );
+    }
+}
+
+enum SetupDeviceAction {
+    Continue,
+    Submit(Vec<String>),
+    Cancel,
+}
+
+/// Select account-bound devices inside the TUI. The initial selection includes
+/// every device; callers may still let the operator deselect a subset.
+pub(crate) async fn run_setup_device_selection(
+    devices: Vec<Device>,
+) -> Result<Option<Vec<String>>> {
+    if devices.is_empty() {
+        return Ok(None);
+    }
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(PecronError::InvalidInput(
+            "the setup wizard requires an interactive terminal".into(),
+        ));
+    }
+    enable_raw_mode().map_err(terminal_error)?;
+    let _restore = TerminalRestore;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen, crossterm::cursor::Hide).map_err(terminal_error)?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(stdout)).map_err(terminal_error)?;
+    let mut events = EventStream::new();
+    let mut state = SetupDeviceSelectionState::new(devices);
+    let result = loop {
+        terminal
+            .draw(|frame| state.render(frame))
+            .map_err(terminal_error)?;
+        match events.next().await {
+            Some(Ok(Event::Key(key)))
+                if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+            {
+                match state.handle_key(key.code) {
+                    SetupDeviceAction::Continue => {}
+                    SetupDeviceAction::Cancel => break None,
+                    SetupDeviceAction::Submit(keys) => break Some(keys),
+                }
+            }
+            Some(Ok(Event::Resize(_, _))) | Some(Ok(_)) => {}
+            Some(Err(error)) => return Err(terminal_error(error)),
+            None => break None,
+        }
+    };
+    terminal.show_cursor().map_err(terminal_error)?;
+    Ok(result)
+}
+
+pub(crate) async fn show_setup_message(
+    title: &str,
+    message: &str,
+    retry_label: &str,
+) -> Result<bool> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(PecronError::InvalidInput(
+            "the setup wizard requires an interactive terminal".into(),
+        ));
+    }
+    enable_raw_mode().map_err(terminal_error)?;
+    let _restore = TerminalRestore;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen, crossterm::cursor::Hide).map_err(terminal_error)?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(stdout)).map_err(terminal_error)?;
+    let mut events = EventStream::new();
+    loop {
+        terminal
+            .draw(|frame| {
+                let area = centered_rect(78, 48, frame.area());
+                frame.render_widget(Clear, area);
+                frame.render_widget(
+                    Paragraph::new(vec![
+                        Line::from(Span::styled(title, bold())),
+                        Line::from(""),
+                        Line::from(message),
+                        Line::from(""),
+                        Line::from(format!("Enter: {retry_label} · Esc: cancel")),
+                    ])
+                    .alignment(Alignment::Center)
+                    .block(Block::default().borders(Borders::ALL)),
+                    area,
+                );
+            })
+            .map_err(terminal_error)?;
+        match events.next().await {
+            Some(Ok(Event::Key(key)))
+                if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+            {
+                if key.code == KeyCode::Enter {
+                    terminal.show_cursor().map_err(terminal_error)?;
+                    return Ok(true);
+                }
+                if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+                    terminal.show_cursor().map_err(terminal_error)?;
+                    return Ok(false);
+                }
+            }
+            Some(Ok(Event::Resize(_, _))) | Some(Ok(_)) => {}
+            Some(Err(error)) => return Err(terminal_error(error)),
+            None => return Ok(false),
+        }
+    }
+}
+
+pub(crate) async fn with_setup_progress<T>(
+    message: &str,
+    operation: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(PecronError::InvalidInput(
+            "the setup wizard requires an interactive terminal".into(),
+        ));
+    }
+    enable_raw_mode().map_err(terminal_error)?;
+    let _restore = TerminalRestore;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen, crossterm::cursor::Hide).map_err(terminal_error)?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(stdout)).map_err(terminal_error)?;
+    terminal
+        .draw(|frame| {
+            let area = centered_rect(78, 42, frame.area());
+            frame.render_widget(Clear, area);
+            frame.render_widget(
+                Paragraph::new(vec![
+                    Line::from(Span::styled("Pecron setup", bold())),
+                    Line::from(""),
+                    Line::from(message),
+                    Line::from(""),
+                    Line::from("Please wait…"),
+                ])
+                .alignment(Alignment::Center)
+                .block(Block::default().borders(Borders::ALL)),
+                area,
+            );
+        })
+        .map_err(terminal_error)?;
+    let result = operation.await;
+    terminal.show_cursor().map_err(terminal_error)?;
+    result
+}
+
+fn field_style(focused: bool) -> Style {
+    if focused {
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+    }
+}
+
+fn region_name(region: Region) -> &'static str {
+    match region {
+        Region::US => "North America (US)",
+        Region::EU => "Europe (EU)",
+        Region::CN => "China (CN)",
+    }
 }
 
 #[cfg(test)]
@@ -1047,6 +1584,87 @@ mod tests {
     }
 
     #[test]
+    fn setup_credentials_render_masks_password_and_region_selection_moves() {
+        let mut state = SetupCredentialsState::new(
+            "synthetic@example.invalid".into(),
+            Some(SecretString::new("private-password")),
+            Region::US,
+            true,
+        );
+        state.focus = SetupField::Password;
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| state.render(frame)).unwrap();
+        let rendered = buffer_lines(&terminal).join("\n");
+        assert!(!rendered.contains("private-password"));
+        assert!(rendered.contains("••••••••••••••••"));
+        state.focus = SetupField::Region;
+        assert_eq!(
+            state.handle_key(KeyCode::Right),
+            SetupCredentialsAction::Continue
+        );
+        assert_eq!(state.region, Region::EU);
+        assert_eq!(
+            state.handle_key(KeyCode::Left),
+            SetupCredentialsAction::Continue
+        );
+        assert_eq!(state.region, Region::US);
+        let mut locked =
+            SetupCredentialsState::new("synthetic@example.invalid".into(), None, Region::EU, false);
+        locked.focus = SetupField::Region;
+        assert_eq!(
+            locked.handle_key(KeyCode::Right),
+            SetupCredentialsAction::Continue
+        );
+        assert_eq!(locked.region, Region::EU);
+        assert_eq!(
+            locked.handle_key(KeyCode::Enter),
+            SetupCredentialsAction::Continue
+        );
+        assert!(locked.message.contains("email and password"));
+        assert_eq!(
+            locked.handle_key(KeyCode::Esc),
+            SetupCredentialsAction::Cancel
+        );
+    }
+
+    #[test]
+    fn setup_device_selection_starts_with_every_bound_device_selected() {
+        let devices = vec![
+            Device {
+                device_name: "E300 first".into(),
+                device_key: "SYNTH-ONE".into(),
+                ..Device::default()
+            },
+            Device {
+                device_name: "E300 second".into(),
+                device_key: "SYNTH-TWO".into(),
+                ..Device::default()
+            },
+        ];
+        let mut state = SetupDeviceSelectionState::new(devices);
+        let SetupDeviceAction::Submit(all) = state.handle_key(KeyCode::Enter) else {
+            panic!("all devices should be selected by default");
+        };
+        assert_eq!(all, ["SYNTH-ONE", "SYNTH-TWO"]);
+
+        state.handle_key(KeyCode::Char('n'));
+        assert!(matches!(
+            state.handle_key(KeyCode::Enter),
+            SetupDeviceAction::Continue
+        ));
+        assert!(state.message.contains("Select at least one"));
+        state.handle_key(KeyCode::Char(' '));
+        let SetupDeviceAction::Submit(subset) = state.handle_key(KeyCode::Enter) else {
+            panic!("a selected subset should be accepted");
+        };
+        assert_eq!(subset, ["SYNTH-ONE"]);
+        assert!(matches!(
+            state.handle_key(KeyCode::Char('q')),
+            SetupDeviceAction::Cancel
+        ));
+    }
+
+    #[test]
     fn keyboard_navigation_views_pause_poll_and_help_have_explicit_actions() {
         let mut state = TuiState::new(Duration::from_secs(70), 20);
         let mut snapshot = sample_snapshot();
@@ -1077,6 +1695,7 @@ mod tests {
         assert!(state.show_help);
         assert_eq!(state.handle_key(KeyCode::Esc), TuiAction::Continue);
         assert!(!state.show_help);
+        assert_eq!(state.handle_key(KeyCode::Char('s')), TuiAction::Reconfigure);
     }
 
     #[test]

@@ -16,9 +16,10 @@ The config defaults to `~/.config/pecron-monitor/config.yaml`, honoring
 `PECRON_CONFIG` select another path. `setup` logs in, shows the devices bound
 to that account, lets the operator select devices, fetches product TSL and
 existing local auth keys, and preserves local address and control mappings from
-an earlier config. `setup --auto` selects every account-bound device and uses
-the conservative defaults without prompting. It does not regenerate a local
-auth key.
+an earlier config. Leaving the device selection blank selects every
+account-bound device; entering keys still selects a subset. `setup --auto` also
+selects every account-bound device and uses conservative defaults without
+prompting. It does not regenerate a local auth key.
 
 The config store restricts files to owner read/write permissions and uses an
 atomic replacement. `config show` redacts passwords, local auth keys, alert
@@ -56,10 +57,19 @@ still enforce the Pecron REST polling floor.
 ```sh
 cargo run --features tui --bin pecron -- tui
 cargo run --features tui --bin pecron -- tui --refresh-seconds 70
+cargo run --features tui --bin pecron -- tui --setup
 ```
 
 The package also defines the `pecron-addon` binary, so Cargo needs the
 `--bin pecron` option to choose the CLI when running from this workspace.
+
+If no configured devices are available, `pecron tui` opens an in-TUI account
+and device setup flow, then starts the dashboard after saving. Press `s` in
+the dashboard to reconfigure. The wizard masks password entry and starts with
+all account-bound devices selected; press `Space` to toggle one, `a` to select
+all, or `n` to clear the selection. `--setup` opens the wizard before the
+dashboard even when a configuration already exists. Canceling reconfiguration
+keeps the existing configuration.
 
 The dashboard shows battery, input/output power, temperature, transport,
 quality and data age, with separate device detail, source diagnostic and raw
