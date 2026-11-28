@@ -831,10 +831,17 @@
   The corresponding run
   [46120069065](https://github.com/jsight/unofficial-pecron-api-rs/actions/runs/46120069065)
   passed every Rust/quality job and the amd64 image build; its native aarch64
-  image build failed during Docker's `cargo build`. The CI workflow now captures
-  plain Buildx output, includes compiler output in the job summary, and emits
-  error annotations so the next run exposes the failure cause. Gate `.30` and
-  add-on image validation remain pending.
+  image build failed during Docker's `cargo build`: the arm64 musl linker could
+  not resolve `__aarch64_ldadd4_sync` from BlueZ/D-Bus. Commit `26570d9` added
+  `-latomic` and a runtime library package, but hosted run
+  [46120816658](https://github.com/jsight/unofficial-pecron-api-rs/actions/runs/46120816658)
+  still failed its aarch64 image link while all Rust/quality, Linux/macOS/
+  Windows, MSRV, and amd64 image jobs passed. GitHub's failure annotation
+  truncated the linker command before its diagnostics. The Dockerfile now
+  disables GCC outline atomics for the aarch64 musl C build, and CI filters
+  linker diagnostics so another failure remains readable. Local Docker access
+  is unavailable, so hosted CI must validate the update. Gate `.30` remains
+  pending revalidation.
 
 **Research date:** 2026-11-27\
 **Workspace:** `unofficial-pecron-api-rs`\

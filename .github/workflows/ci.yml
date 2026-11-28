@@ -143,9 +143,9 @@ jobs:
         if: failure() && steps.addon_build.outcome == 'failure'
         shell: bash
         run: |
-          details="$(grep -E 'error|failed to|ERROR:|^ *--> ' "$RUNNER_TEMP/addon-build.log" | tail -n 40 | tr '\n' ';' || true)"
+          details="$(grep -E 'undefined reference|cannot find|cannot open|collect2:|ld: |ld\.lld:|clang: error|fatal error:|error: could not compile' "$RUNNER_TEMP/addon-build.log" | tail -n 8 | cut -c1-350 | tr '\n' ';' || true)"
           if [[ -z "$details" ]]; then
-            details="$(tail -n 100 "$RUNNER_TEMP/addon-build.log" | tr '\n' ';')"
+            details="$(tail -n 8 "$RUNNER_TEMP/addon-build.log" | cut -c1-350 | tr '\n' ';')"
           fi
           echo "::error title=Home Assistant image build failed::$details"
           {
