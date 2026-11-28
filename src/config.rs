@@ -9,7 +9,7 @@ use std::{
     collections::HashSet,
     fs::{self, OpenOptions},
     io::Write,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
@@ -686,6 +686,25 @@ impl Ipv4Subnet {
         }
         (start..=end).map(Ipv4Addr::from).collect()
     }
+}
+
+impl std::fmt::Display for Ipv4Subnet {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}/{}", self.address, self.prefix)
+    }
+}
+
+/// Best-effort detection of the host's primary IPv4 `/24` for setup discovery.
+/// The UDP connect performs route selection only; it sends no datagram. Callers
+/// can supply a subnet manually when the host has multiple LANs or a different
+/// prefix length.
+pub fn detect_default_lan_subnet() -> Option<Ipv4Subnet> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((Ipv4Addr::new(8, 8, 8, 8), 80)).ok()?;
+    let IpAddr::V4(address) = socket.local_addr().ok()?.ip() else {
+        return None;
+    };
+    Ipv4Subnet::new(address, 24).ok()
 }
 
 /// Find reachable TCP/6607 candidates with concurrency and time bounds.

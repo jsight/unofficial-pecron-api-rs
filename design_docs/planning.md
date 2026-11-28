@@ -1370,6 +1370,133 @@ review. The add-on has both lifecycle tests and a secret/permission review.
   hardware tests and separately preserves the API package's auth/model/client
   regression cases.
 
+## Connection flow audit — 2026-11-28
+
+The local checkout `/home/jsightler/project/homeassistant/pecron/pecron-monitor`
+was used as the primary parity reference for setup and live connection paths.
+The audit compared its `cloud_api.py`, `setup_wizard.py`, `lan_scan.py`,
+`monitor_polling.py`, `monitor_cloud.py`, and `ble_transport.py` against Rust
+cloud requests, setup, local transports, coordinator, and CLI/TUI wiring.
+
+### Cloud login and local auth keys
+
+- North America domain retry already matches: Python retries with the fallback
+  `userDomain` only for codes 5015, 5031, and 5420; Rust uses the same
+  boundaries. The supplied account listed its bound device, so login-domain
+  selection was not the cause of the reported 404.
+- Both clients POST `pk` and `dk` to the exact mixed-case route
+  `/v2/binding/enduserapi/getAuthKey`. Python `get_auth_key()` then tries
+  `/regenerateAuthKey` when the read route returns an API failure or raises an
+  HTTP/network exception. Rust correctly formed the first request, but its
+  HTTP 404 became `PecronError::Http`; setup also disabled the fallback. This
+  directly explains the failure.
+- Rust now preserves a cached device-local key, offers the upstream fallback
+  only after explicit consent, prompts before rotation in interactive CLI/TUI
+  setup, and exposes `setup --regenerate-auth-key` for unattended use. Tests
+  assert the exact route casing, HTTP 404→regeneration sequence, opt-in
+  boundary, and cached-key retention without a key request.
+- Library `prepare_config_device` remains conservative. CLI setup fetches TSL
+  separately and fetches a local key only when none is cached. A setup rerun
+  must not silently rotate a key cached by another local client.
+
+### Wi-Fi and BLE setup wiring
+
+- Upstream setup obtains auth keys before LAN discovery. It scans TCP/6607
+  candidates, identifies devices by completing the local authenticated
+  handshake, and asks for a manual IP for unmatched devices. It scans BLE
+  advertisements separately and matches the device-key suffix against
+  `QUEC_BLE` names/addresses.
+- Rust already had bounded subnet scanning, injectable scanner/authenticator
+  interfaces, passive handshake verification, and BLE suffix matching, but
+  setup did not call any of them. It also did not save global `--mode`, so
+  `setup --mode wifi` did not configure Wi-Fi as the selected runtime mode.
+- Setup now saves the selected transport mode, uses best-effort host IPv4
+  `/24` detection (or asks for a bounded manual `/24`–`/32` subnet),
+  authenticates TCP/6607 matches before saving LAN addresses, and offers manual
+  IP assignment for unmatched Wi-Fi devices. Interactive CLI setup can scan
+  BLE and save suffix matches; first-run TUI setup runs both allowed local
+  discovery paths. `--auto` scans Wi-Fi by default; BLE-only mode enables
+  dynamic matching even if setup did not observe an address.
+- These discovery probes remain passive: they scan a bounded range, open
+  TCP/6607 candidates, and complete authentication only. They do not read
+  status or issue controls. Host subnet detection uses a UDP route lookup and
+  sends no datagram to the route-selection address.
+
+### Runtime parity gaps found
+
+- Rust runtime sources are created only from configured `lan_ip` and BLE
+  enable/address fields. Upstream `MonitorPollingMixin._setup_local_transports`
+  scans devices that have auth keys but no LAN IP; `_rediscover_device` can
+  replace an unpinned address after repeated local connection failures. Setup
+  now discovers the initial address; runtime startup and recovery after
+  DHCP/address changes still need a stateful, injectable rediscovery source.
+- Rust exposes and tests `CloudClient::is_device_online`, and MQTT parses
+  online/offline events, but the operator monitor does not yet reproduce
+  upstream offline-specific diagnostics and recovery context. Add explicit
+  offline checks while continuing local Wi-Fi/BLE reads, and keep source and
+  quality output consistent with successful local data.
+- Upstream temporarily enables `high_frequency_reporting` for
+  model-supported devices during initial telemetry/MQTT cache warm-up, then
+  disables it without read-back because it is transient. The control router
+  sends this non-boolean property through cloud REST (as in the supplied run),
+  while its generic policy may attempt an explicitly connected local path for
+  other types. Rust has the TSL code and generic transient-write support but no
+  model-aware warm-up lifecycle. Parity must avoid writes in local-only/offline
+  mode, skip known no-op models, and clean up on timeout, cancellation, and
+  early errors.
+
+### Upstream tests and Rust validation
+
+- Auth-key fallback: `pecron-monitor/tests/unit/test_auth_key.py` covers the
+  read-only form request, API and exception fallback, and both-endpoints-fail
+  handling. Rust mock HTTP tests are `cloud_api::tests::auth_key_*` and
+  `cli::setup_workflow_tests::setup_uses_explicit_regeneration_fallback_after_http_404`.
+- Setup/local scan: `tests/unit/test_setup_security.py`,
+  `tests/hardware/test_auto_discovery.py`,
+  `tests/unit/test_ble_transport.py::TestBleScan`, `setup_wizard.py`, and
+  `lan_scan.py` define selection, passive verification, and suffix-match
+  contracts. Rust tests use synthetic keys/addresses/advertisements and fake
+  scanner/authenticator interfaces; hardware scans remain opt-in.
+- Runtime recovery and priority: `tests/unit/test_request_status.py` covers
+  BLE→TCP→MQTT→REST fallback, local failures, five-failure rediscovery,
+  pinned-IP behavior, and reconnection. `tests/unit/test_monitor_auth.py`
+  covers offline fallback/cloud recovery; `tests/unit/test_monitor_mqtt.py`
+  covers online/offline events and reconnect/subscription order.
+- Status/warm-up: `tests/unit/test_status_output.py` covers unknown source,
+  local-only suppression of cloud warm-up writes, online warm-up/cleanup, and
+  exact status output. `monitor_polling.py::_high_freq_effective`,
+  `_enable_high_freq_reporting`, and `_disable_high_freq_reporting` contain
+  the model and transient-write behavior.
+- Validation on this host: auth-key and setup-focused test groups passed; the
+  all-feature suite passed (224 library tests, 3 add-on binary tests, 60
+  integration tests, and 4 doctests); `cargo check --all-features`, the
+  CLI-only/no-BLE test build, strict all-target Clippy, rustfmt, diff
+  whitespace checks, and `cargo doc --all-features --no-deps` passed. The first
+  sandboxed mock-server run was blocked because loopback binds are denied; the
+  focused tests and full suite passed with loopback permission. No Pecron
+  account, broker, LAN device, or BLE adapter was used.
+
+The initial implementation and remaining runtime parity items are tracked in
+follow-up GUR epic `gur-b4398efb`. Its graph was re-read after creating the
+edges; all arrows below point blocker → dependent, and a topological order
+exists:
+
+| Follow-up task | Blocked by | State / gates |
+| --- | --- | --- |
+| `.2` auth-key 404 fallback and cached-key preservation | old `.3`, `.12` | Closed; `gate-390611f9`, `gate-754a7fd1` passed |
+| `.1` CLI/TUI Wi-Fi and BLE setup discovery | `.2`, old `.6`, `.7`, `.12`, `.25` | Closed; `gate-3f128ee2`, `gate-e43124ac` passed |
+| `.5` runtime Wi-Fi discovery/recovery | `.1`, old `.11`, `.14` | Open; `gate-7a15c4e5` pending |
+| `.4` cloud-offline diagnostics with local telemetry | old `.8`, `.14`, `.15` | Open; `gate-6783fe2c` pending |
+| `.3` transient cloud reporting warm-up | `.4`, old `.8`, `.14`, `.16` | Open; `gate-8a0a9ba9` pending |
+| `.6` end-to-end cloud/Wi-Fi/BLE lifecycle contract | `.1`, `.3`, `.4`, `.5` | Open; `gate-a67781fb` pending |
+| Epic closeout | every subtask and gate | Open; `gate-ee09213c` pending |
+
+The new dependency audit found no cycles: `.2 → .1 → .5 → .6`, and
+`.4 → .3 → .6`, with `.1` and `.4` also directly blocking `.6`. The closed
+original transport, monitor, diagnostics, CLI, and TUI tasks are prerequisites
+where they provide the underlying implementation contract. The earlier parity
+epic was already closed before this live-flow audit uncovered the gaps.
+
 ## Sources
 
 - [`unofficial-pecron-api` README](https://github.com/jsight/unofficial-pecron-api)

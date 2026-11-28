@@ -396,11 +396,13 @@ YAML itself necessarily contains the credentials needed by an unattended
 monitor; keep it outside version control and protect backups.
 
 `CloudClient::get_device_auth_key` uses the read-only `getAuthKey` endpoint.
-Key rotation uses the separate `regenerate_device_auth_key` call; the optional
-fallback requires an explicit `allow_regeneration: true`. LAN setup scans only
-an explicitly selected `/24` or smaller IPv4 range for TCP/6607 candidates,
-then `discover_lan_devices` verifies candidates with the local authentication
-handshake. BLE setup can match Pecron advertisements by the device-key suffix.
+Key rotation uses the separate `regenerate_device_auth_key` call; setup asks
+before using the upstream `regenerateAuthKey` fallback, and unattended setup
+requires `--regenerate-auth-key`. LAN setup uses the host's best-effort detected
+IPv4 `/24` or a manually supplied `/24`–`/32` subnet to scan for TCP/6607
+candidates, then `discover_lan_devices` verifies candidates with the local
+authentication handshake. BLE setup can match Pecron advertisements by the
+device-key suffix.
 These setup probes do not request status or send controls. See
 `cargo test config::tests` and `cargo test cloud_api::tests::auth_key_read` for
 the filesystem, redaction, matching, and mock cloud coverage.

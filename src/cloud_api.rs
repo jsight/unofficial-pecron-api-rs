@@ -177,14 +177,16 @@ impl CloudClient {
     }
 
     /// Try the read-only endpoint first. Rotation is only attempted when the
-    /// caller explicitly opts in and the read endpoint returns an API error.
+    /// caller explicitly opts in and the read endpoint returns an API or HTTP
+    /// error. Upstream Pecron setup falls back to `regenerateAuthKey` when
+    /// `getAuthKey` is unavailable (including HTTP 404 responses).
     pub async fn get_device_auth_key_with_optional_regeneration(
         &self,
         device: &Device,
         allow_regeneration: bool,
     ) -> Result<SecretString> {
         match self.get_device_auth_key(device).await {
-            Err(PecronError::Api { .. }) if allow_regeneration => {
+            Err(PecronError::Api { .. } | PecronError::Http(_)) if allow_regeneration => {
                 self.regenerate_device_auth_key(device).await
             }
             result => result,
@@ -632,6 +634,55 @@ mod tests {
             stream.write_all(response.as_bytes()).await.unwrap();
             stream.shutdown().await.unwrap();
             request
+        });
+        (address, task)
+    }
+
+    async fn api_server_sequence(
+        responses: Vec<(u16, &'static str)>,
+    ) -> (SocketAddr, tokio::task::JoinHandle<Vec<Vec<u8>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0_u8; 2048];
+                loop {
+                    let count = stream.read(&mut chunk).await.unwrap();
+                    if count == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..count]);
+                    if let Some(header_end) =
+                        request.windows(4).position(|window| window == b"\r\n\r\n")
+                    {
+                        let headers = String::from_utf8_lossy(&request[..header_end]);
+                        let content_length = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if request.len() >= header_end + 4 + content_length {
+                            break;
+                        }
+                    }
+                }
+                requests.push(request);
+                let reason = if status == 404 { "Not Found" } else { "OK" };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+            requests
         });
         (address, task)
     }
@@ -1117,10 +1168,8 @@ mod tests {
         let secret = client.get_device_auth_key(&device).await.unwrap();
         assert_eq!(secret.expose_secret(), "MDEyMzQ1Njc4OWFiY2RlZg==");
         assert!(!format!("{secret:?}").contains("MDEyMzQ1Njc4OWFiY2RlZg=="));
-        let request = String::from_utf8(server.await.unwrap())
-            .unwrap()
-            .to_ascii_lowercase();
-        assert!(request.starts_with("post /v2/binding/enduserapi/getauthkey "));
+        let request = String::from_utf8(server.await.unwrap()).unwrap();
+        assert!(request.starts_with("POST /v2/binding/enduserapi/getAuthKey "));
         assert!(request.contains("content-type: application/x-www-form-urlencoded"));
         assert!(request.ends_with("pk=product-1&dk=device-2"));
     }
@@ -1142,10 +1191,70 @@ mod tests {
                 .await,
             Err(PecronError::Api { code: 4001, .. })
         ));
-        let request = String::from_utf8(server.await.unwrap())
-            .unwrap()
-            .to_ascii_lowercase();
-        assert!(request.starts_with("post /v2/binding/enduserapi/getauthkey "));
-        assert!(!request.contains("regenerateauthkey"));
+        let request = String::from_utf8(server.await.unwrap()).unwrap();
+        assert!(request.starts_with("POST /v2/binding/enduserapi/getAuthKey "));
+        assert!(!request.contains("regenerateAuthKey"));
+    }
+
+    #[tokio::test]
+    async fn auth_key_regeneration_fallback_handles_http_404_when_explicitly_allowed() {
+        let (address, server) = api_server_sequence(vec![
+            (404, r#"{"message":"route not found"}"#),
+            (
+                200,
+                r#"{"code":200,"data":{"authKey":"MDEyMzQ1Njc4OWFiY2RlZg=="}}"#,
+            ),
+        ])
+        .await;
+        let endpoint = Url::parse(&format!("http://{address}/")).unwrap();
+        let mut client = CloudClient::with_test_endpoint(Region::US, endpoint);
+        client.set_test_access_token("synthetic-access-token");
+        let device = Device {
+            product_key: "product-1".into(),
+            device_key: "device-2".into(),
+            ..Device::default()
+        };
+
+        let secret = client
+            .get_device_auth_key_with_optional_regeneration(&device, true)
+            .await
+            .unwrap();
+        assert_eq!(secret.expose_secret(), "MDEyMzQ1Njc4OWFiY2RlZg==");
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 2);
+        let requests = requests
+            .iter()
+            .map(|request| String::from_utf8_lossy(request).into_owned())
+            .collect::<Vec<_>>();
+        assert!(requests[0].starts_with("POST /v2/binding/enduserapi/getAuthKey "));
+        assert!(requests[1].starts_with("POST /v2/binding/enduserapi/regenerateAuthKey "));
+        assert!(requests[1].ends_with("pk=product-1&dk=device-2"));
+    }
+
+    #[tokio::test]
+    async fn auth_key_http_404_does_not_rotate_without_explicit_opt_in() {
+        let (address, server) =
+            api_server_sequence(vec![(404, r#"{"message":"route not found"}"#)]).await;
+        let endpoint = Url::parse(&format!("http://{address}/")).unwrap();
+        let mut client = CloudClient::with_test_endpoint(Region::US, endpoint);
+        client.set_test_access_token("synthetic-access-token");
+        let device = Device {
+            product_key: "product-1".into(),
+            device_key: "device-2".into(),
+            ..Device::default()
+        };
+
+        assert!(matches!(
+            client
+                .get_device_auth_key_with_optional_regeneration(&device, false)
+                .await,
+            Err(PecronError::Http(_))
+        ));
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            String::from_utf8_lossy(&requests[0])
+                .starts_with("POST /v2/binding/enduserapi/getAuthKey ")
+        );
     }
 }

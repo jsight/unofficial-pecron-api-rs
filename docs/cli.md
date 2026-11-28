@@ -17,9 +17,20 @@ The config defaults to `~/.config/pecron-monitor/config.yaml`, honoring
 to that account, lets the operator select devices, fetches product TSL and
 existing local auth keys, and preserves local address and control mappings from
 an earlier config. Leaving the device selection blank selects every
-account-bound device; entering keys still selects a subset. `setup --auto` also
-selects every account-bound device and uses conservative defaults without
-prompting. It does not regenerate a local auth key.
+account-bound device; entering keys still selects a subset. Setup preserves an
+existing local auth key, fetches product TSL, and discovers local transports
+allowed by the selected mode. Wi-Fi discovery probes the detected local `/24`
+for TCP/6607 and authenticates candidates before saving an address; unmatched
+devices can be assigned a LAN IP manually. Interactive setup can also scan BLE
+and match advertisements by device-key suffix. The selected `--mode` is saved
+to the config.
+
+If the read-only `getAuthKey` route fails, interactive setup asks before trying
+the upstream `regenerateAuthKey` fallback because rotation may invalidate keys
+cached by other clients. Noninteractive setup keeps rotation disabled unless
+`--regenerate-auth-key` is supplied. `setup --auto` selects every account-bound
+device and uses conservative defaults without prompting; it scans Wi-Fi but
+does not rotate keys unless explicitly allowed.
 
 The config store restricts files to owner read/write permissions and uses an
 atomic replacement. `config show` redacts passwords, local auth keys, alert

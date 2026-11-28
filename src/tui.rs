@@ -1441,20 +1441,28 @@ pub(crate) async fn show_setup_message(
     }
 }
 
-pub(crate) async fn with_setup_progress<T>(
+pub(crate) async fn with_setup_progress<T, E>(
     message: &str,
-    operation: impl Future<Output = Result<T>>,
-) -> Result<T> {
+    operation: impl Future<Output = std::result::Result<T, E>>,
+) -> std::result::Result<T, E>
+where
+    E: From<PecronError>,
+{
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(PecronError::InvalidInput(
             "the setup wizard requires an interactive terminal".into(),
-        ));
+        )
+        .into());
     }
-    enable_raw_mode().map_err(terminal_error)?;
+    enable_raw_mode().map_err(terminal_error).map_err(E::from)?;
     let _restore = TerminalRestore;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, crossterm::cursor::Hide).map_err(terminal_error)?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(stdout)).map_err(terminal_error)?;
+    execute!(stdout, EnterAlternateScreen, crossterm::cursor::Hide)
+        .map_err(terminal_error)
+        .map_err(E::from)?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(stdout))
+        .map_err(terminal_error)
+        .map_err(E::from)?;
     terminal
         .draw(|frame| {
             let area = centered_rect(78, 42, frame.area());
@@ -1472,9 +1480,13 @@ pub(crate) async fn with_setup_progress<T>(
                 area,
             );
         })
-        .map_err(terminal_error)?;
+        .map_err(terminal_error)
+        .map_err(E::from)?;
     let result = operation.await;
-    terminal.show_cursor().map_err(terminal_error)?;
+    terminal
+        .show_cursor()
+        .map_err(terminal_error)
+        .map_err(E::from)?;
     result
 }
 

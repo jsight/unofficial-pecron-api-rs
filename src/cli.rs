@@ -19,7 +19,10 @@ use crate::{
     ControlRouter, Device, DeviceProperties, Monitor, MonitorDevice, MonitorPolicy,
     MonitorSnapshot, PecronError, PropertyValue, Region, Result, TransportCoordinator,
     TransportMode, TransportPolicy, TslProperty,
-    config::{ConfigDevice, ConfigRegion, ConfigStore},
+    config::{
+        ConfigDevice, ConfigRegion, ConfigStore, Ipv4Subnet, TcpDeviceAuthenticator, TcpLanScanner,
+        detect_default_lan_subnet, discover_lan_devices,
+    },
     controls::{CloudRestControlBackend, WifiControlBackend, control_datapoints_with_overrides},
     diagnostics::DiagnosticReport,
     transport::selection::{CloudRestStatusSource, StatusSource, WifiTcpStatusSource},
@@ -170,6 +173,11 @@ enum Command {
         /// Select every account-bound device and use conservative defaults.
         #[arg(long)]
         auto: bool,
+        /// Allow the cloud fallback to replace a device-local auth key when
+        /// the read-only getAuthKey endpoint fails. This may invalidate keys
+        /// cached by other local clients.
+        #[arg(long)]
+        regenerate_auth_key: bool,
     },
     /// Inspect or validate the saved configuration without connecting.
     Config {
@@ -374,7 +382,10 @@ async fn dispatch(cli: Cli) -> Result<()> {
             print_completions(*shell);
             return Ok(());
         }
-        Command::Setup { auto } => return run_setup(&cli, *auto).await,
+        Command::Setup {
+            auto,
+            regenerate_auth_key,
+        } => return run_setup(&cli, *auto, *regenerate_auth_key).await,
         Command::Status { watch } => return run_monitor(&cli, *watch).await,
         Command::Monitor => return run_monitor(&cli, true).await,
         #[cfg(feature = "tui")]
@@ -647,7 +658,7 @@ fn run_config_command(cli: &Cli, command: &ConfigCommand) -> Result<()> {
     Ok(())
 }
 
-async fn run_setup(cli: &Cli, auto: bool) -> Result<()> {
+async fn run_setup(cli: &Cli, auto: bool, regenerate_auth_key: bool) -> Result<()> {
     if !auto && !io::stdin().is_terminal() {
         return Err(PecronError::InvalidInput(
             "setup prompts require a terminal; pass --auto with credentials in arguments, environment, or config"
@@ -693,20 +704,38 @@ async fn run_setup(cli: &Cli, auto: bool) -> Result<()> {
         }
     }
     let region = resolved_region(cli, Some(&existing));
-    let config = prepare_setup_config(
-        &client,
-        existing,
-        SetupConfigOptions {
-            email,
-            password,
-            region,
-            account_devices: &account_devices,
-            selected_device_keys: &keys,
-            poll_interval,
-            low_battery_threshold,
-        },
-    )
-    .await?;
+    let mut setup_options = SetupConfigOptions {
+        email,
+        password,
+        region,
+        account_devices: &account_devices,
+        selected_device_keys: &keys,
+        poll_interval,
+        low_battery_threshold,
+        transport: resolved_mode(cli, Some(&existing)),
+        allow_auth_key_regeneration: regenerate_auth_key,
+    };
+    let mut config = match prepare_setup_config(&client, existing.clone(), setup_options.clone())
+        .await
+    {
+        Ok(config) => config,
+        Err(SetupConfigError::AuthKey(error))
+            if !setup_options.allow_auth_key_regeneration && !auto =>
+        {
+            let answer = prompt_line(
+                "The read-only device auth-key lookup failed. Try the upstream regeneration fallback? This may invalidate keys cached by other local clients [y/N]: ",
+            )?;
+            if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                return Err(error);
+            }
+            setup_options.allow_auth_key_regeneration = true;
+            prepare_setup_config(&client, existing.clone(), setup_options)
+                .await
+                .map_err(PecronError::from)?
+        }
+        Err(error) => return Err(error.into()),
+    };
+    configure_setup_local_transports(cli, &mut config, auto || cli.json, false).await?;
     let store = save_setup_config(cli, &config)?;
     if cli.json {
         print_json(
@@ -727,7 +756,7 @@ async fn prepare_setup_config(
     client: &CloudClient,
     mut config: AppConfig,
     options: SetupConfigOptions<'_>,
-) -> Result<AppConfig> {
+) -> std::result::Result<AppConfig, SetupConfigError> {
     let selected = crate::config::select_bound_devices(
         options.account_devices,
         options.selected_device_keys,
@@ -744,8 +773,28 @@ async fn prepare_setup_config(
                     .eq_ignore_ascii_case(&selected_device.device_key)
             })
             .expect("selected device came from account list");
-        let mut prepared =
-            crate::config::prepare_config_device(client, device, true, false).await?;
+        let mut prepared = crate::config::prepare_config_device(client, device, false, false)
+            .await
+            .map_err(SetupConfigError::Preparation)?;
+        if let Some(auth_key) = selected_device
+            .auth_key
+            .clone()
+            .filter(|auth_key| !auth_key.is_empty())
+        {
+            // Keep a cached local key. Re-fetching through the cloud can rotate
+            // it and disconnect already configured clients.
+            prepared.auth_key = Some(auth_key);
+        } else {
+            prepared.auth_key = Some(
+                client
+                    .get_device_auth_key_with_optional_regeneration(
+                        device,
+                        options.allow_auth_key_regeneration,
+                    )
+                    .await
+                    .map_err(SetupConfigError::AuthKey)?,
+            );
+        }
         prepared.lan_ip = selected_device.lan_ip;
         prepared.ble_address = selected_device.ble_address;
         prepared.ble_enabled = selected_device.ble_enabled;
@@ -759,6 +808,7 @@ async fn prepare_setup_config(
         Region::EU => ConfigRegion::Eu,
         Region::CN => ConfigRegion::Cn,
     };
+    config.transport = options.transport;
     config.devices = configured;
     if let Some(poll_interval) = options.poll_interval {
         config.poll_interval = poll_interval;
@@ -771,6 +821,7 @@ async fn prepare_setup_config(
     Ok(config)
 }
 
+#[derive(Clone)]
 struct SetupConfigOptions<'a> {
     email: String,
     password: crate::SecretString,
@@ -779,6 +830,203 @@ struct SetupConfigOptions<'a> {
     selected_device_keys: &'a [String],
     poll_interval: Option<u64>,
     low_battery_threshold: Option<u8>,
+    transport: TransportMode,
+    allow_auth_key_regeneration: bool,
+}
+
+#[derive(Debug)]
+enum SetupConfigError {
+    Preparation(PecronError),
+    AuthKey(PecronError),
+}
+
+impl From<PecronError> for SetupConfigError {
+    fn from(error: PecronError) -> Self {
+        Self::Preparation(error)
+    }
+}
+
+impl From<SetupConfigError> for PecronError {
+    fn from(error: SetupConfigError) -> Self {
+        match error {
+            SetupConfigError::Preparation(error) | SetupConfigError::AuthKey(error) => error,
+        }
+    }
+}
+
+async fn configure_setup_local_transports(
+    cli: &Cli,
+    config: &mut AppConfig,
+    automatic: bool,
+    tui_mode: bool,
+) -> Result<()> {
+    if mode_uses_wifi(config.transport) {
+        let scan = if automatic || tui_mode {
+            true
+        } else {
+            !matches!(
+                prompt_line("Scan the local Wi-Fi network for Pecron devices? [Y/n]: ")?
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "n" | "no"
+            )
+        };
+        if scan {
+            let subnet = match detect_default_lan_subnet() {
+                Some(subnet) => Some(subnet),
+                None if !automatic && !tui_mode => {
+                    let answer = prompt_line(
+                        "LAN subnet in CIDR form (for example 192.168.1.0/24; Enter to skip): ",
+                    )?;
+                    if answer.trim().is_empty() {
+                        None
+                    } else {
+                        Some(parse_ipv4_subnet(&answer)?)
+                    }
+                }
+                None => None,
+            };
+            if let Some(subnet) = subnet {
+                if !tui_mode {
+                    eprintln!("Scanning {subnet} for Pecron TCP/6607 endpoints...");
+                }
+                let scanner = TcpLanScanner {
+                    subnet,
+                    timeout_each: Duration::from_millis(350),
+                };
+                let authenticator = TcpDeviceAuthenticator {
+                    timeout: Duration::from_secs(3),
+                };
+                match discover_lan_devices(&config.devices, &scanner, &authenticator).await {
+                    Ok(found) => {
+                        apply_lan_discoveries(config, found);
+                    }
+                    Err(error) if !tui_mode => {
+                        eprintln!("Wi-Fi discovery was unavailable: {error}")
+                    }
+                    Err(_) => {}
+                }
+            } else if !tui_mode {
+                eprintln!("No LAN subnet detected; skipping automatic Wi-Fi discovery.");
+            }
+        }
+
+        if !automatic && !tui_mode {
+            for device in &mut config.devices {
+                if device.lan_ip.is_some() {
+                    continue;
+                }
+                let name = if device.name.is_empty() {
+                    &device.device_key
+                } else {
+                    &device.name
+                };
+                let answer = prompt_line(&format!("LAN IP for {name} (Enter to skip): "))?;
+                if answer.trim().is_empty() {
+                    continue;
+                }
+                device.lan_ip = Some(answer.parse().map_err(|_| {
+                    PecronError::InvalidInput("LAN address must be a valid IP address".into())
+                })?);
+            }
+        }
+    }
+
+    #[cfg(feature = "ble")]
+    if mode_uses_ble(config.transport) && !cli.no_ble {
+        let scan = if tui_mode {
+            true
+        } else if automatic {
+            config.transport == TransportMode::BleOnly
+        } else {
+            !matches!(
+                prompt_line("Scan for Pecron devices via Bluetooth? [Y/n]: ")?
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "n" | "no"
+            )
+        };
+        if scan {
+            match crate::transport::ble::scan_ble_devices(Duration::from_secs(10)).await {
+                Ok(advertisements) => {
+                    apply_ble_discoveries(config, advertisements, !automatic && !tui_mode)?
+                }
+                Err(error) if !tui_mode => {
+                    eprintln!("Bluetooth discovery was unavailable: {error}")
+                }
+                Err(_) => {}
+            }
+        }
+        if config.transport == TransportMode::BleOnly {
+            for device in &mut config.devices {
+                device.ble_enabled = true;
+            }
+        }
+    }
+
+    #[cfg(not(feature = "ble"))]
+    if config.transport == TransportMode::BleOnly && !cli.no_ble {
+        return Err(PecronError::InvalidInput(
+            "BLE setup is unavailable; rebuild with the ble feature".into(),
+        ));
+    }
+
+    let _ = cli;
+    Ok(())
+}
+
+fn parse_ipv4_subnet(input: &str) -> Result<Ipv4Subnet> {
+    let (address, prefix) = input.trim().split_once('/').ok_or_else(|| {
+        PecronError::InvalidInput("LAN subnet must use CIDR form, such as 192.168.1.0/24".into())
+    })?;
+    let address = address
+        .parse::<std::net::Ipv4Addr>()
+        .map_err(|_| PecronError::InvalidInput("LAN subnet address must be IPv4".into()))?;
+    let prefix = prefix.parse::<u8>().map_err(|_| {
+        PecronError::InvalidInput("LAN subnet prefix must be from /24 to /32".into())
+    })?;
+    Ipv4Subnet::new(address, prefix)
+}
+
+fn apply_lan_discoveries(config: &mut AppConfig, found: Vec<(String, std::net::IpAddr)>) {
+    for (device_key, address) in found {
+        if let Some(device) = config
+            .devices
+            .iter_mut()
+            .find(|device| device.device_key.eq_ignore_ascii_case(&device_key))
+        {
+            device.lan_ip = Some(address);
+        }
+    }
+}
+
+#[cfg(feature = "ble")]
+fn apply_ble_discoveries(
+    config: &mut AppConfig,
+    advertisements: Vec<crate::transport::ble::BleAdvertisement>,
+    allow_manual_address: bool,
+) -> Result<()> {
+    for device in &mut config.devices {
+        match crate::config::match_ble_advertisement(&device.device_key, advertisements.clone()) {
+            Ok(Some(advertisement)) => {
+                device.ble_address = Some(advertisement.address);
+                device.ble_enabled = true;
+            }
+            Ok(None) => {}
+            Err(_) if allow_manual_address => {
+                let answer = prompt_line(&format!(
+                    "BLE address for {} (multiple matches found; Enter to skip): ",
+                    device.device_key
+                ))?;
+                if !answer.trim().is_empty() {
+                    device.ble_address = Some(answer.trim().to_owned());
+                    device.ble_enabled = true;
+                }
+            }
+            Err(error) => eprintln!("BLE match for {} is ambiguous: {error}", device.device_key),
+        }
+    }
+    Ok(())
 }
 
 fn save_setup_config(cli: &Cli, config: &AppConfig) -> Result<ConfigStore> {
@@ -1574,24 +1822,43 @@ async fn run_tui_setup(cli: &Cli) -> Result<TuiSetupOutcome> {
         else {
             return Ok(TuiSetupOutcome::Cancelled);
         };
-        let config = match crate::tui::with_setup_progress(
+        let mut setup_options = SetupConfigOptions {
+            email: credentials.email.clone(),
+            password: credentials.password.clone(),
+            region,
+            account_devices: &account_devices,
+            selected_device_keys: &selected_device_keys,
+            poll_interval: None,
+            low_battery_threshold: None,
+            transport: resolved_mode(cli, Some(&existing)),
+            allow_auth_key_regeneration: false,
+        };
+        let config_result = crate::tui::with_setup_progress(
             "Fetching device metadata and local access keys",
-            prepare_setup_config(
-                &client,
-                existing.clone(),
-                SetupConfigOptions {
-                    email: credentials.email,
-                    password: credentials.password,
-                    region,
-                    account_devices: &account_devices,
-                    selected_device_keys: &selected_device_keys,
-                    poll_interval: None,
-                    low_battery_threshold: None,
-                },
-            ),
+            prepare_setup_config(&client, existing.clone(), setup_options.clone()),
         )
-        .await
-        {
+        .await;
+        let config_result = match config_result {
+            Err(SetupConfigError::AuthKey(_)) if !setup_options.allow_auth_key_regeneration => {
+                if !crate::tui::show_setup_message(
+                    "Device auth key unavailable",
+                    "The read-only key lookup failed. Trying the upstream regeneration fallback may invalidate keys cached by other local clients.",
+                    "regenerate key",
+                )
+                .await?
+                {
+                    return Ok(TuiSetupOutcome::Cancelled);
+                }
+                setup_options.allow_auth_key_regeneration = true;
+                crate::tui::with_setup_progress(
+                    "Trying the explicitly approved auth-key regeneration fallback",
+                    prepare_setup_config(&client, existing.clone(), setup_options),
+                )
+                .await
+            }
+            result => result,
+        };
+        let mut config = match config_result {
             Ok(config) => config,
             Err(_) => {
                 if !crate::tui::show_setup_message(
@@ -1606,6 +1873,11 @@ async fn run_tui_setup(cli: &Cli) -> Result<TuiSetupOutcome> {
                 continue;
             }
         };
+        crate::tui::with_setup_progress(
+            "Searching for configured Pecron devices over local Wi-Fi and Bluetooth",
+            configure_setup_local_transports(cli, &mut config, true, true),
+        )
+        .await?;
         let store = match crate::tui::with_setup_progress(
             "Saving the configuration with owner-only file permissions",
             async { save_setup_config(cli, &config) },
@@ -2396,6 +2668,7 @@ mod baseline {
         }
         for args in [
             vec!["pecron", "setup", "--auto"],
+            vec!["pecron", "setup", "--auto", "--regenerate-auth-key"],
             vec!["pecron", "config", "show"],
             vec!["pecron", "diagnose", "--json"],
             vec!["pecron", "controls", "--device", "e1500"],
@@ -2634,12 +2907,77 @@ mod setup_workflow_tests {
     use url::Url;
 
     use super::{
-        Cli, SetupConfigOptions, prepare_setup_config, save_setup_config, setup_account_devices,
+        Cli, SetupConfigOptions, apply_lan_discoveries, parse_ipv4_subnet, prepare_setup_config,
+        save_setup_config, setup_account_devices,
     };
     use crate::{
         AppConfig, ConfigDevice, ConfigRegion, Device, Region, SecretString,
         cloud_auth::CloudClient,
     };
+
+    #[test]
+    fn setup_lan_subnet_input_is_bounded_to_small_ipv4_ranges() {
+        let subnet = parse_ipv4_subnet("192.168.4.77/24").unwrap();
+        assert_eq!(subnet.to_string(), "192.168.4.77/24");
+        assert!(parse_ipv4_subnet("10.0.0.0/16").is_err());
+        assert!(parse_ipv4_subnet("fd00::/64").is_err());
+    }
+
+    #[test]
+    fn setup_applies_only_authenticated_lan_matches_to_bound_devices() {
+        let mut config = AppConfig {
+            devices: vec![
+                ConfigDevice {
+                    device_key: "DK-ONE".into(),
+                    ..ConfigDevice::default()
+                },
+                ConfigDevice {
+                    device_key: "DK-TWO".into(),
+                    ..ConfigDevice::default()
+                },
+            ],
+            ..AppConfig::default()
+        };
+        apply_lan_discoveries(
+            &mut config,
+            vec![
+                ("dk-one".into(), "192.168.1.60".parse().unwrap()),
+                ("not-selected".into(), "192.168.1.61".parse().unwrap()),
+            ],
+        );
+        assert_eq!(
+            config.devices[0].lan_ip.unwrap().to_string(),
+            "192.168.1.60"
+        );
+        assert!(config.devices[1].lan_ip.is_none());
+    }
+
+    #[cfg(feature = "ble")]
+    #[test]
+    fn setup_applies_ble_suffix_match_and_enables_local_transport() {
+        let mut config = AppConfig {
+            devices: vec![ConfigDevice {
+                device_key: "ACD9296AD469".into(),
+                ..ConfigDevice::default()
+            }],
+            ..AppConfig::default()
+        };
+        super::apply_ble_discoveries(
+            &mut config,
+            vec![crate::transport::ble::BleAdvertisement {
+                address: "AA:BB:CC:DD:EE:69".into(),
+                name: "QUEC_BLE_D469".into(),
+                rssi: Some(-50),
+            }],
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            config.devices[0].ble_address.as_deref(),
+            Some("AA:BB:CC:DD:EE:69")
+        );
+        assert!(config.devices[0].ble_enabled);
+    }
 
     async fn read_request(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
@@ -2670,15 +3008,22 @@ mod setup_workflow_tests {
     }
 
     async fn mock_api(responses: Vec<&'static str>) -> (Url, JoinHandle<Vec<Vec<u8>>>) {
+        mock_api_statuses(responses.into_iter().map(|body| (200, body)).collect()).await
+    }
+
+    async fn mock_api_statuses(
+        responses: Vec<(u16, &'static str)>,
+    ) -> (Url, JoinHandle<Vec<Vec<u8>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address: SocketAddr = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
             let mut requests = Vec::new();
-            for body in responses {
+            for (status, body) in responses {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 requests.push(read_request(&mut stream).await.unwrap());
+                let reason = if status == 404 { "Not Found" } else { "OK" };
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 stream.write_all(response.as_bytes()).await.unwrap();
@@ -2705,10 +3050,71 @@ mod setup_workflow_tests {
     }
 
     #[tokio::test]
+    async fn setup_uses_explicit_regeneration_fallback_after_http_404() {
+        let (endpoint, server) = mock_api_statuses(vec![
+            (
+                200,
+                r#"{"code":200,"data":{"properties":[{"code":"battery_percentage","name":"Battery","dataType":"INT","subType":"R"}]}}"#,
+            ),
+            (404, r#"{"message":"read-only route unavailable"}"#),
+            (
+                200,
+                r#"{"code":200,"data":{"authKey":"AQIDBAUGBwgJCgsMDQ4PEA=="}}"#,
+            ),
+        ])
+        .await;
+        let mut client = CloudClient::with_test_endpoint(Region::US, endpoint);
+        client.set_test_access_token("synthetic-access-token");
+        let account_devices = vec![Device {
+            device_name: "Cabin E300".into(),
+            product_key: "PK-ONE".into(),
+            device_key: "DK-ONE".into(),
+            ..Device::default()
+        }];
+        let config = prepare_setup_config(
+            &client,
+            AppConfig {
+                devices: vec![ConfigDevice {
+                    product_key: "PK-ONE".into(),
+                    device_key: "DK-ONE".into(),
+                    auth_key: Some(SecretString::new("")),
+                    ..ConfigDevice::default()
+                }],
+                ..AppConfig::default()
+            },
+            SetupConfigOptions {
+                email: "synthetic@example.invalid".into(),
+                password: SecretString::new("synthetic-password"),
+                region: Region::US,
+                account_devices: &account_devices,
+                selected_device_keys: &["DK-ONE".into()],
+                poll_interval: None,
+                low_battery_threshold: None,
+                transport: crate::TransportMode::WifiOnly,
+                allow_auth_key_regeneration: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            config.devices[0].auth_key.as_ref().unwrap().expose_secret(),
+            "AQIDBAUGBwgJCgsMDQ4PEA=="
+        );
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 3);
+        let requests = requests
+            .iter()
+            .map(|request| String::from_utf8_lossy(request).into_owned())
+            .collect::<Vec<_>>();
+        assert!(requests[0].starts_with("GET /v2/binding/enduserapi/productTSL?"));
+        assert!(requests[1].starts_with("POST /v2/binding/enduserapi/getAuthKey "));
+        assert!(requests[2].starts_with("POST /v2/binding/enduserapi/regenerateAuthKey "));
+    }
+
+    #[tokio::test]
     async fn setup_workflow_fetches_only_selected_bound_device_and_preserves_local_settings() {
         let (endpoint, server) = mock_api(vec![
             r#"{"code":200,"data":{"properties":[{"code":"battery_percentage","name":"Battery","dataType":"INT","subType":"R"}]}}"#,
-            r#"{"code":200,"data":{"authKey":"MDEyMzQ1Njc4OWFiY2RlZg=="}}"#,
         ])
         .await;
         let mut client = CloudClient::with_test_endpoint(Region::US, endpoint);
@@ -2733,7 +3139,7 @@ mod setup_workflow_tests {
                 product_key: "PK-ONE".into(),
                 device_key: "DK-ONE".into(),
                 name: "Cabin E300".into(),
-                auth_key: Some(SecretString::new("MDEyMzQ1Njc4OWFiY2RlZg==")),
+                auth_key: Some(SecretString::new("AQIDBAUGBwgJCgsMDQ4PEA==")),
                 lan_ip: Some("192.168.1.45".parse().unwrap()),
                 ble_address: Some("AA:BB:CC:DD:EE:FF".into()),
                 ble_enabled: true,
@@ -2755,11 +3161,14 @@ mod setup_workflow_tests {
                 selected_device_keys: &["DK-ONE".into()],
                 poll_interval: None,
                 low_battery_threshold: None,
+                transport: crate::TransportMode::WifiOnly,
+                allow_auth_key_regeneration: false,
             },
         )
         .await
         .unwrap();
         assert_eq!(configured.region, ConfigRegion::Eu);
+        assert_eq!(configured.transport, crate::TransportMode::WifiOnly);
         assert_eq!(configured.poll_interval, 83);
         assert_eq!(configured.alerts.low_battery_percent, Some(20));
         assert_eq!(configured.devices.len(), 1);
@@ -2774,20 +3183,16 @@ mod setup_workflow_tests {
         );
         assert_eq!(
             device.auth_key.as_ref().unwrap().expose_secret(),
-            "MDEyMzQ1Njc4OWFiY2RlZg=="
+            "AQIDBAUGBwgJCgsMDQ4PEA=="
         );
         assert_eq!(device.tsl_cache.as_ref().unwrap().len(), 1);
         let requests = server.await.unwrap();
-        assert_eq!(requests.len(), 2);
-        let captured = requests
-            .iter()
-            .map(|request| String::from_utf8_lossy(request).to_ascii_lowercase())
-            .collect::<Vec<_>>();
-        assert!(captured[0].starts_with("get /v2/binding/enduserapi/producttsl?"));
-        assert!(captured[0].contains("pk=pk-one"));
-        assert!(captured[1].starts_with("post /v2/binding/enduserapi/getauthkey"));
-        assert!(captured[1].contains("dk=dk-one"));
-        assert!(captured.iter().all(|request| !request.contains("pk-two")));
+        assert_eq!(requests.len(), 1);
+        let captured = String::from_utf8_lossy(&requests[0]).to_ascii_lowercase();
+        assert!(captured.starts_with("get /v2/binding/enduserapi/producttsl?"));
+        assert!(captured.contains("pk=pk-one"));
+        assert!(!captured.contains("dk=dk-one"));
+        assert!(!captured.contains("pk-two"));
 
         let config_dir =
             std::env::temp_dir().join(format!("pecron-setup-workflow-{}", std::process::id()));
