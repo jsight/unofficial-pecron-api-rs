@@ -947,18 +947,34 @@
   disconnect routine, retries transient event-loop errors during cleanup, and
   has a fake-broker regression that signals shutdown only after the reconnect
   error branch is entered and verifies `DISCONNECT` on the new connection.
-  Local all-features tests, strict Clippy, rustfmt and whitespace checks pass;
-  hosted CI and a retagged release run remain pending.
+  Local all-features tests, strict Clippy, rustfmt and whitespace checks pass.
+- Commit `1d5fd15` routes every `run_ha_mqtt` exit through bounded graceful
+  disconnect cleanup and adds a fake-broker regression for shutdown during
+  reconnect-error backoff. The remote `v0.1.0` tag points to
+  `1d5fd155d71e88b97643e3ecf83b3c4c1815c38f`. CI run
+  [46129738294](https://github.com/jsight/unofficial-pecron-api-rs/actions/runs/46129738294)
+  passed all nine jobs, including Windows, Linux/macOS targets, MSRV, quality
+  checks, and both add-on architectures. Release run
+  [46129751691](https://github.com/jsight/unofficial-pecron-api-rs/actions/runs/46129751691)
+  attempt 1 hit an `ETIMEDOUT` while uploading the already-built macOS x86_64
+  archive. Attempt 2 reran that job successfully; all five CLI platform
+  archives and `SHA256SUMS` were attached and verified, both add-on image jobs
+  passed, and the workflow deleted the temporary GitHub Release. A follow-up
+  API request returned HTTP 404 while the source tag remained at the fix
+  commit. This completes the hosted reliability validation tracked by GUR
+  task `.31`.
 
-**Research date:** 2026-11-27\
+**Research date:** 2026-11-27 (updated 2026-11-28)\
 **Workspace:** `unofficial-pecron-api-rs`\
 **Status:** The research and GUR work breakdown cover 31 child tasks. Tasks
-`.1`–`.30` are closed with their linked gates passed; `.31` is in progress with
-focused local coverage passing and hosted CI/release revalidation pending. CI
-and release run 461275 passed on `0fb662a`, including all platforms, five
-archives, checksums, both add-on images and temporary-release removal. The
-parent acceptance gate remains pending the `.31` reliability fix and final
-full-goal audit.
+`.1`–`.31` are closed with their linked gates passed. The final GUR audit found
+69/69 child gates passed, 78 prerequisite-to-dependent edges, no dependency
+cycles, and no closed task with an open blocker. The added `.31` edges correctly
+run from `.27`, `.28`, and `.30` into `.31`. CI run 46129738294 and release run
+46129751691 attempt 2 passed on `1d5fd15`; all five CLI archives, checksums,
+both add-on images, and temporary-release removal were verified. The full
+local all-features suite and strict quality checks pass; the parent acceptance
+gate passed after this audit.
 
 Release engineering follow-up is tracked by GUR tasks `.29` (initial commit),
 `.30` (cross-platform CI), `.28` (versioned release pipeline), and `.31`
