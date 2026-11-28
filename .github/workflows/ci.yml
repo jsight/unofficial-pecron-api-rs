@@ -99,6 +99,18 @@ jobs:
             tail -n 120 "$RUNNER_TEMP/cargo-test.log"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Annotate failed test names
+        if: failure() && steps.tests.outcome == 'failure'
+        shell: bash
+        run: |
+          failed_tests="$(grep -E '^test .* \.\.\. FAILED$' "$RUNNER_TEMP/cargo-test.log" | sed -E 's/^test (.*) \.\.\. FAILED$/\1/' || true)"
+          if [[ -z "$failed_tests" ]]; then
+            echo "::error title=Rust test failure::cargo test failed; inspect the test output summary."
+          else
+            while IFS= read -r test_name; do
+              echo "::error title=Failed Rust test::$test_name"
+            done <<< "$failed_tests"
+          fi
 
   home-assistant-addon:
     name: Build Home Assistant add-on images (amd64, aarch64)
