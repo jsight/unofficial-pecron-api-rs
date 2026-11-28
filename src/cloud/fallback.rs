@@ -312,7 +312,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn rest_fallback_retries_transient_http_errors_then_returns_properties() {
         let success = r#"{"code":200,"data":{"customizeTslInfo":[{"resourceCode":"battery_percentage","resourceValce":"88"}]}}"#;
         let (endpoint, server) =
@@ -330,15 +330,16 @@ mod tests {
         let properties = client
             .get_device_properties_with_retry(
                 &mut device,
-                CloudRetryPolicy::new(3, Duration::from_secs(3), Duration::from_secs(5)).unwrap(),
+                CloudRetryPolicy::new(3, Duration::from_millis(1), Duration::from_millis(5))
+                    .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(properties.battery_percentage, Some(88));
         // Retry delays are asserted without sockets in
-        // cloud_retries_are_bounded_and_double_to_the_cap. This integration
-        // contract checks the actual HTTP retry and response instead of mixing
-        // the paused Tokio clock with platform-specific socket readiness.
+        // cloud_retries_are_bounded_and_double_to_the_cap. Keep the live Tokio
+        // clock here because this integration contract coordinates real TCP
+        // socket readiness with the retry timer.
         let requests = server.await.unwrap();
         assert_eq!(requests.len(), 2);
         assert!(
@@ -371,7 +372,7 @@ mod tests {
         assert_eq!(server.await.unwrap().len(), 1);
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn transient_read_retries_stop_at_the_configured_attempt_limit() {
         let (endpoint, server) = fake_api(vec![
             (503, "unavailable"),
@@ -385,13 +386,14 @@ mod tests {
         let error = client
             .get_device_properties_with_retry(
                 &mut device,
-                CloudRetryPolicy::new(3, Duration::from_secs(2), Duration::from_secs(5)).unwrap(),
+                CloudRetryPolicy::new(3, Duration::from_millis(1), Duration::from_millis(5))
+                    .unwrap(),
             )
             .await
             .unwrap_err();
         assert!(matches!(error, PecronError::Http(_)));
         // Exact retry delays are covered by cloud_retries_are_bounded_and_double_to_the_cap;
-        // this socket test verifies the configured attempt limit.
+        // this live-clock socket test verifies the configured attempt limit.
         assert_eq!(server.await.unwrap().len(), 3);
     }
 

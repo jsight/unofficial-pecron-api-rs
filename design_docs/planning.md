@@ -899,8 +899,20 @@
 - Restricted `actions/download-artifact` to `pattern: pecron-*` and extended
   `scripts/test-cli-package.sh` to assert the filter, so Buildx records are not
   included in release asset collection. The package and release-artifact
-  contract and YAML assertion pass locally. The `v0.1.0` tag points to
-  `7d60bd3`; the updated workflow needs a new commit/tag run.
+  contract and YAML assertion pass locally. CI run
+  [46125672038](https://github.com/jsight/unofficial-pecron-api-rs/actions/runs/46125672038)
+  passed every completed job but was cancelled on macOS arm64. Release run
+  [46126171299](https://github.com/jsight/unofficial-pecron-api-rs/actions/runs/46126171299)
+  passed Windows archive creation, the artifact filter prerequisite, both
+  add-on images, and the other four CLI targets. Its macOS arm64 job built and
+  smoke-tested the binary, then failed in
+  `cloud::fallback::tests::rest_fallback_retries_transient_http_errors_then_returns_properties`
+  because the loopback mock connection was refused. That test and the
+  max-attempt socket test used Tokio's paused clock with real TCP listeners.
+  The local fix removes the paused clock and reduces test-only retry delays to
+  milliseconds; all ten cloud fallback tests pass locally with loopback access.
+  The tag still points to `78a2e70`; the fix commit and another tag run are
+  pending.
 
 **Research date:** 2026-11-27\
 **Workspace:** `unofficial-pecron-api-rs`\
@@ -910,7 +922,9 @@ four gates passed and its cross-platform release gate failed on the Windows
 release artifact issue; it remains in progress. `.28` has one failed artifact
 gate and one pending release-removal gate. Windows path normalization is
 validated in release CI; the new artifact filter passes its local contract.
-Both tasks await another hosted release retry. Parent acceptance remains open.
+The latest release run exposed a paused-clock/loopback interaction in the macOS
+arm64 test suite; the local fix passes focused tests and needs hosted
+revalidation. Parent acceptance remains open.
 
 Release engineering follow-up is tracked by GUR tasks `.29` (initial commit),
 `.30` (cross-platform CI), and `.28` (versioned release pipeline). The release
