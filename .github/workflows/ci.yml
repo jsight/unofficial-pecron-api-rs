@@ -84,7 +84,21 @@ jobs:
       - name: Build all targets with BLE enabled
         run: cargo build --locked --all-features --all-targets
       - name: Run hardware-free tests
-        run: cargo test --locked --all-features
+        id: tests
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked --all-features -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"
+      - name: Summarize failed tests
+        if: failure() && steps.tests.outcome == 'failure'
+        shell: bash
+        run: |
+          {
+            echo "### ${{ matrix.name }} test output"
+            echo '```text'
+            tail -n 120 "$RUNNER_TEMP/cargo-test.log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   home-assistant-addon:
     name: Build Home Assistant add-on images (amd64, aarch64)

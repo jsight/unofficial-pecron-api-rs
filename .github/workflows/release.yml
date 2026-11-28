@@ -64,7 +64,7 @@ jobs:
       - name: Smoke test the release binary
         run: cargo run --locked --release --target "${{ matrix.target }}" --features tui --bin pecron -- --version
       - name: Run hardware-free tests
-        run: cargo test --locked --all-features
+        run: cargo test --locked --all-features -- --test-threads=1
       - name: Create platform archive
         shell: bash
         run: scripts/package-cli.sh "${{ matrix.target }}" "$GITHUB_REF_NAME" "target/${{ matrix.target }}/release/${{ matrix.binary }}" "$RUNNER_TEMP/pecron-release"
@@ -104,6 +104,7 @@ jobs:
       - name: Create checksums
         run: cd dist && sha256sum pecron-*.tar.gz > SHA256SUMS
       - name: Create GitHub Release
+        id: create_release
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" dist/pecron-*.tar.gz dist/SHA256SUMS --verify-tag --generate-notes
@@ -123,30 +124,20 @@ jobs:
             grep -Fqx "pecron-${GITHUB_REF_NAME}-${target}.tar.gz" <<< "$assets"
           done
           grep -Fqx SHA256SUMS <<< "$assets"
-
-  remove-validation-release:
-    name: Remove and verify temporary v0.1.0 release
-    needs: [publish]
-    if: ${{ always() && github.ref == 'refs/tags/v0.1.0' }}
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - name: Delete the temporary release and verify it is absent
+      - name: Remove the temporary v0.1.0 validation release
+        if: ${{ always() && steps.create_release.outcome == 'success' && github.ref == 'refs/tags/v0.1.0' }}
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
           REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
           if [[ "$TAG" != "v0.1.0" ]]; then
-            echo "Refusing to remove a release other than the temporary v0.1.0 validation release."
+            echo "Refusing to remove a release other than the temporary v0.1.0 validation release." >&2
             exit 1
           fi
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release delete "$TAG" --yes
-          fi
+          gh release delete "$TAG" --yes
 
           status="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
             --header "Accept: application/vnd.github+json" \

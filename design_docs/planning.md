@@ -760,11 +760,54 @@
   energy tests. The API project references remain its README and
   `tests/test_auth.py`, `test_models.py`, and `test_client.py`.
 
+### Packaging and CI implementation `.23` — 2026-11-28
+
+- Added Cargo repository/readme/license metadata, an MIT `LICENSE`, and an
+  explicit package allowlist. `cargo package --offline --locked --allow-dirty`
+  verified the crate; `cargo package --list --allow-dirty` showed 71 public
+  files and excluded workflow files, the internal planning document, add-on
+  manifests, local config, and build output. `Cargo.lock` stayed unchanged.
+- Added stable and Rust 1.85 quality jobs, a native runner matrix for Linux
+  x86_64/aarch64, macOS x86_64/arm64 and Windows x86_64, plus multi-architecture
+  add-on image builds. Release tags are checked against `Cargo.toml` and
+  `CHANGELOG.md`; the release job packages the TUI-enabled CLI for each target
+  and generates `SHA256SUMS`. Only publish and the one-tag cleanup job receive
+  `contents: write`. The cleanup job targets only `v0.1.0`, removes its GitHub
+  Release after the publish attempt, and verifies the release API returns 404;
+  the source tag remains.
+- Added `scripts/package-cli.sh` and its archive contract test. The archive
+  contains the executable, license, changelog, README, public docs and examples;
+  it also includes `design_docs/planning.md` to keep the README's relative link
+  valid, while omitting local Supervisor config and deployment files. A real
+  Linux release binary was packaged and
+  extracted; `pecron --help`, `pecron tui --help`, the refresh option, and the
+  generated checksum all passed. Synthetic Linux and Windows archive contracts
+  preserve the expected executable names and layout.
+- Verified the declared Rust 1.85 MSRV with both
+  `cargo +1.85.0 check --offline --locked --no-default-features --lib` and
+  `cargo +1.85.0 check --offline --locked --all-features --all-targets`.
+  Stable validation passed formatting, strict Clippy and all 274 hardware-free
+  tests (212 library, 2 add-on binary, 60 integration), plus 4 README doctests.
+  The isolated add-on source-context build, all-feature rustdoc, example build,
+  and 27-file Markdown link scan also passed.
+- Workflow YAML and targeted assertions confirm the configured target matrix,
+  locked commands, version checks, artifact names, secret-free fake-only CI,
+  and least-privilege permissions. Main CI run `46117817947` passed Linux
+  x86_64/aarch64, Windows x86_64, MSRV, and Linux quality checks; both macOS
+  test jobs failed with exit code 101, and the add-on image build exposed a
+  missing `README.md` in the Docker build context. The Dockerfile now copies the
+  embedded README, and platform tests run serially with a failure summary for
+  the rerun. The `v0.1.0` tag workflow has not run yet; `.30` (CI) and `.28`
+  (release) remain in progress. Commit `cae10a9` is pushed to `main`; no version
+  tag or remote release has been created.
+
 **Research date:** 2026-11-27\
 **Workspace:** `unofficial-pecron-api-rs`\
-**Status:** Research and the GUR work breakdown are complete. Tasks `.17`, `.24`,
-`.25`, and `.27` are closed. Documentation `.22` now has all review and
-compilation gates passed; packaging/release `.23` and parent acceptance remain
+**Status:** Research and the GUR work breakdown are complete across 30 child
+tasks. Tasks `.1`–`.22`, `.24`–`.27`, and `.29` are closed. Local packaging,
+MSRV, artifact, and workflow-review gates for `.23` passed; it remains in
+progress until GitHub Actions and versioned release validations in `.30` and
+`.28` pass. Tasks `.28` and `.30` are in progress; parent acceptance remains
 open.
 
 Release engineering follow-up is tracked by GUR tasks `.29` (initial commit),
@@ -1039,13 +1082,16 @@ workspace, so the ID is authoritative if the link is not externally reachable.
 | `gur-93e29c55.25` | Optional live TUI with deterministic rendering tests and manual UX review |
 | `gur-93e29c55.26` | Stable embeddable async library API, independent of CLI/runtime globals |
 | `gur-93e29c55.27` | Home Assistant add-on/service integration using the library |
+| `gur-93e29c55.28` | Versioned all-platform CLI and add-on release pipeline validation |
+| `gur-93e29c55.29` | Review and commit the initial project baseline on `main` |
+| `gur-93e29c55.30` | GitHub Actions build/test matrix across Linux, macOS and Windows |
 
 ### Dependency direction and validation
 
 In GUR, a dependency is recorded as `blocker_id → blocked_id`. The dependency
 tool stores the blocker in `parent_id` and the blocked task in `child_id`; this
-was checked directly in the saved task records. The saved graph has 71 directed
-edges across the 27 child tasks. A topological sort of the retrieved graph
+was checked directly in the saved task records. The saved graph has 75 directed
+edges across the 30 child tasks. A topological sort of the retrieved graph
 completed, so there are no cycles or self-dependencies.
 
 | Task | Blocked by |
@@ -1072,26 +1118,32 @@ completed, so there are no cycles or self-dependencies.
 | `.20` energy counters | `.19` |
 | `.21` shared test harness | `.1` |
 | `.22` docs | `.13`–`.20`, `.24`–`.27` |
-| `.23` packaging/release | `.22`, `.24`–`.27` |
+| `.23` packaging/release closeout | `.22`, `.24`–`.28`, `.30` |
 | `.24` full CLI | `.13`–`.16`, `.26` |
 | `.25` TUI | `.14`, `.24`, `.26` |
 | `.26` embedding library | `.1`, `.11`, `.14`, `.19` |
 | `.27` Home Assistant add-on | `.19`, `.20`, `.26` |
+| `.28` versioned release validation | `.30` |
+| `.29` initial source commit | — |
+| `.30` GitHub Actions matrix validation | `.29` |
 
 This orders protocol/auth and test support before transports, then shared data
 and orchestration before user-facing interfaces. Documentation and release work
 wait for the CLI, TUI, library and add-on surfaces they describe/package. The
-optional TUI is low priority; it does not block the library API or transport
-work.
+`.30 → .28 → .23` chain places native CI validation before release-pipeline
+validation and final packaging closeout; `.29 → .30` ensures CI runs against a
+committed baseline. `.23` also directly waits for `.30`, making its native
+validation requirement explicit. The optional TUI remains low priority and
+does not block the library API or transport work.
 
 ### Gate coverage audit
 
 Every child task has at least one linked gate, and every task description
-includes upstream source/test references. The stored records show 57 linked
-child-task gates plus one parent acceptance gate. Tasks `.1`–`.21` and `.24`–`.27`
-are closed with their implementation gates passed; `.22` has passed all linked
-review and compile gates but remains open until its GUR close operation;
-`.23` and the parent acceptance task remain open.
+includes upstream source/test references. The stored records contain 67 child
+gates plus one parent acceptance gate. Tasks `.1`–`.22` and `.24`–`.27` are
+closed with their linked gates passed. `.23` has four local gates passed and
+one native CI/release gate pending; `.28`–`.30` and the parent acceptance task
+remain open.
 
 | Task | Linked gate IDs | Gate intent |
 | --- | --- | --- |
@@ -1117,11 +1169,14 @@ review and compile gates but remains open until its GUR close operation;
 | `.20` | `gate-07c24495`, `gate-3f374c1a`, `gate-f8fd6f15` | Persistent energy behavior; corrected fake-clock/integration contracts; state-file security review |
 | `.21` | `gate-872297e1` | Offline fakes, fixtures and secret-safe tests |
 | `.22` | `gate-4ed8fb61`, `gate-c00fb10d`, `gate-4fea26e1` | Documentation/source review; feature-enabled examples; README doctests |
-| `.23` | `gate-e740d2b0` | Cross-platform CI/release checks |
+| `.23` | `gate-e740d2b0` (pending), `gate-5d39d80f`, `gate-1371312d`, `gate-b8cfcbf0`, `gate-54bc169a` | Native CI/release validation; Cargo package; CLI archive; workflow review; MSRV |
 | `.24` | `gate-4dddf019`, `gate-b186061f`, `gate-57b5f7e4` | Legacy CLI unit-filter smoke; corrected executable CLI contracts; operator UX review (all passed) |
 | `.25` | `gate-48e6679e`, `gate-78abe8a8`, `gate-5c6627df`, `gate-10c6f961` | Legacy filter (superseded); keyboard/accessibility review; feature-enabled rendering/CLI contracts; fake pause/resume/poll-now monitor stream |
 | `.26` | `gate-dc404403`, `gate-d6f8ee9b`, `gate-e2d188c9` | Embedded API/docs; injected-client/stream/no-default contracts; credential/endpoint/lifecycle security |
 | `.27` | `gate-a97868f2`, `gate-37692480`, `gate-3c03878d`, `gate-ad496647` | Legacy smoke; fake broker reconnect/lifecycle; Supervisor schema and isolated build; package security (all passed) |
+| `.28` | `gate-b92eaf54`, `gate-28192a0d` | Temporary versioned release artifacts; release removal and 404 verification |
+| `.29` | `gate-a7158bd8` | Initial commit includes complete source and leaves a clean worktree |
+| `.30` | `gate-7db88c4b` | GitHub Actions quality/build/test matrix |
 | Parent | `gate-5cf7acaa` | Full parity acceptance and child-gate closeout |
 
 The quality gates use fake HTTP/TCP/GATT/MQTT peers, fixed clocks and fixtures
