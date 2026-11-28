@@ -921,28 +921,27 @@
   passed version validation, all five CLI platform builds/archives, and both
   add-on image builds, then failed at `gh release create`: the publish job has
   no checkout and the command had no explicit `--repo`, so GitHub CLI could
-  not discover a git repository. `gh release view v0.1.0 --repo
-  jsight/unofficial-pecron-api-rs` confirms no release was created. The
+  not discover a git repository. The release was absent after this failed
+  attempt. The
   workflow now supplies `--repo` to release create/view/delete, and
   `scripts/test-cli-package.sh` asserts all three commands are repository
-  explicit. The contract, YAML parse, and `git diff --check` pass locally. A
-  fix commit and another tag retry are pending.
+  explicit. The contract, YAML parse, and `git diff --check` pass locally.
+  Commit `0fb662a` was pushed and tagged `v0.1.0`. CI run
+  [46127541420](https://github.com/jsight/unofficial-pecron-api-rs/actions/runs/46127541420)
+  passed all nine jobs. Release run
+  [46127556067](https://github.com/jsight/unofficial-pecron-api-rs/actions/runs/46127556067)
+  completed successfully: all five CLI archives and `SHA256SUMS` were
+  published and verified, both add-on images built, and the temporary release
+  was deleted with HTTP 404 confirmation. Independently confirmed the release
+  is absent and the `v0.1.0` source tag remains on `0fb662a`.
 
 **Research date:** 2026-11-27\
 **Workspace:** `unofficial-pecron-api-rs`\
-**Status:** Research and the GUR work breakdown are complete across 30 child
-tasks. Tasks `.1`–`.22`, `.24`–`.27`, `.29`, and `.30` are closed. `.23` has
-four gates passed and its cross-platform release gate failed on the Windows
-release artifact issue; it remains in progress. `.28` has one failed artifact
-gate and one pending release-removal gate. Windows path normalization is
-validated in release CI; the new artifact filter passes its local contract.
-The latest CI run passed across all nine jobs, including the previously failing
-macOS arm64 fallback tests. The retagged release run built every CLI archive and
-both add-on images but failed before creating a release because the publish job
-could not infer the repository outside a checkout. An explicit repository was
-added to all GitHub CLI release operations and guarded by the local contract;
-hosted revalidation and temporary-release cleanup remain. Parent acceptance
-remains open.
+**Status:** The research and GUR work breakdown cover 30 child tasks. All child
+tasks are closed with all linked gates passed. The current CI and release runs
+passed on `0fb662a`; the release pipeline validated all five target archives,
+`SHA256SUMS`, both add-on images, and temporary-release removal. The parent
+acceptance gate is pending its final full-goal audit.
 
 Release engineering follow-up is tracked by GUR tasks `.29` (initial commit),
 `.30` (cross-platform CI), and `.28` (versioned release pipeline). The release
