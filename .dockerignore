@@ -1,0 +1,17 @@
+.git
+.github
+.guardrails
+.codex
+target
+tests
+examples
+design_docs
+docs
+.env
+.env.*
+*.pem
+*.key
+options.json
+config.local.yaml
+pecron-state.json
+health.json

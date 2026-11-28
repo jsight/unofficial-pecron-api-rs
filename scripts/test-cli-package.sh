@@ -1,0 +1,64 @@
+#!/bin/sh
+set -eu
+
+repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+test_root=$(mktemp -d "${TMPDIR:-/tmp}/pecron-package-test.XXXXXX")
+cleanup() {
+    rm -rf "$test_root"
+}
+trap cleanup EXIT HUP INT TERM
+
+mkdir -p "$test_root/bin" "$test_root/out"
+cat > "$test_root/bin/pecron" <<'EOF'
+#!/bin/sh
+printf 'synthetic pecron package test\n'
+EOF
+chmod 0755 "$test_root/bin/pecron"
+
+"$repo_root/scripts/package-cli.sh" \
+    x86_64-unknown-linux-gnu v0.1.0 \
+    "$test_root/bin/pecron" "$test_root/out"
+
+archive="$test_root/out/pecron-v0.1.0-x86_64-unknown-linux-gnu.tar.gz"
+tar -tzf "$archive" | sort > "$test_root/archive-files.txt"
+cat > "$test_root/expected-files.txt" <<'EOF'
+CHANGELOG.md
+LICENSE
+README.md
+docs/
+docs/alerts.md
+docs/automation-and-restore.md
+docs/cli.md
+docs/home-assistant-addon.md
+docs/library-api.md
+docs/model-support.md
+docs/parity-and-limitations.md
+docs/releasing.md
+examples/
+examples/embedding.rs
+pecron
+EOF
+diff -u "$test_root/expected-files.txt" "$test_root/archive-files.txt"
+if grep -Eq '^(design_docs|\.github|config\.yaml|Dockerfile)(/|$)' "$test_root/archive-files.txt"; then
+    echo "CLI archive contains internal, deployment, or local configuration material" >&2
+    exit 1
+fi
+tar -xzf "$archive" -C "$test_root/out"
+output=$("$test_root/out/pecron")
+test "$output" = "synthetic pecron package test"
+
+cat > "$test_root/bin/pecron.exe" <<'EOF'
+synthetic Windows executable placeholder
+EOF
+"$repo_root/scripts/package-cli.sh" \
+    x86_64-pc-windows-msvc v0.1.0 \
+    "$test_root/bin/pecron.exe" "$test_root/out"
+
+windows_archive="$test_root/out/pecron-v0.1.0-x86_64-pc-windows-msvc.tar.gz"
+tar -tzf "$windows_archive" > "$test_root/windows-archive-files.txt"
+grep -Fxq pecron.exe "$test_root/windows-archive-files.txt"
+if grep -Fxq pecron "$test_root/windows-archive-files.txt"; then
+    echo "Windows archive contains a Unix-named executable" >&2
+    exit 1
+fi
+printf 'CLI archive contents and executable contract passed\n'

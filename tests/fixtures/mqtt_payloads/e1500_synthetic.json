@@ -1,0 +1,17 @@
+{
+  "host_packet_data_jdb": {
+    "host_packet_electric_percentage": 73,
+    "host_packet_voltage": 51.8,
+    "host_packet_temp": 24,
+    "host_packet_status": 2,
+    "host_packet_current": 0.0,
+    "host_packet_ac_switch": 0,
+    "host_packet_dc_switch": 1,
+    "host_packet_ups_status": 0
+  },
+  "total_input_power": 145,
+  "total_output_power": 0,
+  "remain_time": 522,
+  "ac_data_output_hm": {"ac_output_power": 0, "ac_output_voltage": 120},
+  "dc_data_output_hm": {"dc_output_power": 0}
+}

@@ -1,0 +1,80 @@
+name: "Pecron Monitor"
+version: "0.1.0"
+slug: "pecron_monitor"
+description: "Monitor and control Pecron power stations through cloud, Wi-Fi, BLE, and MQTT."
+url: "https://github.com/jsightler/unofficial-pecron-api-rs"
+arch:
+  - amd64
+  - aarch64
+startup: application
+boot: auto
+init: false
+timeout: 30
+host_network: true
+host_dbus: true
+map:
+  - type: data
+    read_only: false
+services:
+  - mqtt:want
+options:
+  region: na
+  transport: automatic
+  poll_interval: 70
+  devices: []
+  homeassistant:
+    enabled: true
+    mqtt_tls: false
+    discovery_prefix: homeassistant
+    clear_discovery_on_startup: false
+    energy_sensors: false
+  alerts:
+    cooldown_minutes: 30
+    telegram:
+      enabled: false
+    ntfy:
+      enabled: false
+    webhook:
+      enabled: false
+schema:
+  email: "email?"
+  password: "password?"
+  region: "list(na|eu|cn)"
+  transport: "list(automatic|cloud_only|local_only|wifi_only|ble_only|mqtt_only|rest_only)"
+  poll_interval: "int(5,3600)"
+  devices:
+    - product_key: str
+      device_key: str
+      name: "str?"
+      product_name: "str?"
+      model: "str?"
+      auth_key: "password?"
+      lan_ip: "str?"
+      ble_address: "str?"
+      ble: bool
+      tsl_cache_json: "str?"
+      controls_json: "str?"
+  homeassistant:
+    enabled: bool
+    mqtt_host: "str(1,)"
+    mqtt_port: "port?"
+    mqtt_tls: bool
+    mqtt_user: "str?"
+    mqtt_password: "password?"
+    discovery_prefix: "str?"
+    clear_discovery_on_startup: bool
+    energy_sensors: bool
+    energy_max_gap_seconds: "float(1,86400)?"
+  alerts:
+    low_battery_percent: "int(1,100)?"
+    cooldown_minutes: "int(0,10080)"
+    telegram:
+      enabled: bool
+      bot_token: "password?"
+      chat_id: "str?"
+    ntfy:
+      enabled: bool
+      url: "password?"
+    webhook:
+      enabled: bool
+      url: "password?"

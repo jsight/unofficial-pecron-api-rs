@@ -1,0 +1,159 @@
+name: Release CLI
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate version and release notes
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Match tag, Cargo version, and changelog
+        shell: bash
+        run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "Release tags must use vMAJOR.MINOR.PATCH" >&2
+            exit 1
+          fi
+          tag_version="${BASH_REMATCH[1]}"
+          cargo_version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          test "$tag_version" = "$cargo_version"
+          grep -Fq "version: \"$tag_version\"" config.yaml
+          grep -Fq "## [$tag_version]" CHANGELOG.md || {
+            echo "Add a ## [$tag_version] changelog section before tagging" >&2
+            exit 1
+          }
+
+  build:
+    name: Build CLI (${{ matrix.target }})
+    needs: validate
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            binary: pecron
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            binary: pecron
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            binary: pecron
+          - os: macos-15
+            target: aarch64-apple-darwin
+            binary: pecron
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            binary: pecron.exe
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux BLE build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --yes libdbus-1-dev pkg-config
+      - name: Build the CLI and optional TUI
+        run: cargo build --locked --release --target "${{ matrix.target }}" --features tui --bin pecron
+      - name: Smoke test the release binary
+        run: cargo run --locked --release --target "${{ matrix.target }}" --features tui --bin pecron -- --version
+      - name: Run hardware-free tests
+        run: cargo test --locked --all-features
+      - name: Create platform archive
+        shell: bash
+        run: scripts/package-cli.sh "${{ matrix.target }}" "$GITHUB_REF_NAME" "target/${{ matrix.target }}/release/${{ matrix.binary }}" "$RUNNER_TEMP/pecron-release"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: pecron-${{ matrix.target }}
+          path: ${{ runner.temp }}/pecron-release/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  home-assistant-addon:
+    name: Build Home Assistant add-on images (amd64, aarch64)
+    needs: validate
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: false
+
+  publish:
+    name: Attach CLI archives to GitHub Release
+    needs: [validate, build, home-assistant-addon]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create checksums
+        run: cd dist && sha256sum pecron-*.tar.gz > SHA256SUMS
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/pecron-*.tar.gz dist/SHA256SUMS --verify-tag --generate-notes
+
+      - name: Verify each platform archive is attached
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          assets="$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name')"
+          for target in \
+            x86_64-unknown-linux-gnu \
+            aarch64-unknown-linux-gnu \
+            x86_64-apple-darwin \
+            aarch64-apple-darwin \
+            x86_64-pc-windows-msvc; do
+            grep -Fqx "pecron-${GITHUB_REF_NAME}-${target}.tar.gz" <<< "$assets"
+          done
+          grep -Fqx SHA256SUMS <<< "$assets"
+
+  remove-validation-release:
+    name: Remove and verify temporary v0.1.0 release
+    needs: [publish]
+    if: ${{ always() && github.ref == 'refs/tags/v0.1.0' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Delete the temporary release and verify it is absent
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ "$TAG" != "v0.1.0" ]]; then
+            echo "Refusing to remove a release other than the temporary v0.1.0 validation release."
+            exit 1
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release delete "$TAG" --yes
+          fi
+
+          status="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+            --header "Accept: application/vnd.github+json" \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/$REPOSITORY/releases/tags/$TAG")"
+          if [[ "$status" != "404" ]]; then
+            echo "Expected the GitHub Release to be absent (HTTP 404), got HTTP $status."
+            exit 1
+          fi
+          echo "Verified the temporary GitHub Release is absent; the v0.1.0 source tag remains."

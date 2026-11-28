@@ -1,0 +1,96 @@
+configuration:
+  email:
+    name: Pecron account email
+    description: Required for cloud REST or MQTT transports.
+  password:
+    name: Pecron account password
+    description: Stored only in the private app data directory at runtime.
+  region:
+    name: Pecron account region
+  transport:
+    name: Preferred transport
+    description: Automatic tries local Wi-Fi and BLE before cloud sources.
+  poll_interval:
+    name: Poll interval
+    description: Cloud transports enforce a 63 second minimum.
+  devices:
+    name: Pecron stations
+    fields:
+      product_key:
+        name: Product key
+      device_key:
+        name: Device key
+      name:
+        name: Display name
+      product_name:
+        name: Product name
+      model:
+        name: Model
+      auth_key:
+        name: Local auth key
+        description: Existing 16 byte Base64 key used by Wi-Fi TCP and BLE.
+      lan_ip:
+        name: Station LAN IP
+      ble_address:
+        name: Bluetooth address
+      ble:
+        name: Enable BLE
+      tsl_cache_json:
+        name: TSL property cache (JSON)
+        description: Optional writable property catalog for local-only commands.
+      controls_json:
+        name: Control mappings (JSON)
+        description: Optional datapoint overrides for custom controls.
+  homeassistant:
+    name: Home Assistant MQTT
+    fields:
+      enabled:
+        name: Publish Home Assistant discovery
+      mqtt_host:
+        name: MQTT broker host
+      mqtt_port:
+        name: MQTT broker port
+      mqtt_tls:
+        name: Use certificate-verified TLS
+      mqtt_user:
+        name: MQTT username
+      mqtt_password:
+        name: MQTT password
+      discovery_prefix:
+        name: Discovery prefix
+      clear_discovery_on_startup:
+        name: Clear owned stale discovery topics
+      energy_sensors:
+        name: Enable energy totals
+      energy_max_gap_seconds:
+        name: Maximum energy integration gap
+  alerts:
+    name: Low-battery alerts
+    fields:
+      low_battery_percent:
+        name: Low-battery threshold
+      cooldown_minutes:
+        name: Per-station cooldown
+      telegram:
+        name: Telegram
+        fields:
+          enabled:
+            name: Enable Telegram
+          bot_token:
+            name: Bot token
+          chat_id:
+            name: Chat ID
+      ntfy:
+        name: ntfy
+        fields:
+          enabled:
+            name: Enable ntfy
+          url:
+            name: ntfy URL
+      webhook:
+        name: Webhook
+        fields:
+          enabled:
+            name: Enable webhook
+          url:
+            name: Webhook URL

@@ -1,0 +1,10 @@
+{
+  "battery_percentage": 88,
+  "battery_temp": 22,
+  "total_input_power": 0,
+  "total_output_power": 35,
+  "remain_time": 240,
+  "ac_switch_hm": 1,
+  "dc_switch_hm": 0,
+  "ups_status_hm": 0
+}
