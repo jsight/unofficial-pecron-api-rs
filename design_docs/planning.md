@@ -783,7 +783,11 @@
   Linux release binary was packaged and
   extracted; `pecron --help`, `pecron tui --help`, the refresh option, and the
   generated checksum all passed. Synthetic Linux and Windows archive contracts
-  preserve the expected executable names and layout.
+  preserve the expected executable names and layout. Release run
+  [46123839850](https://github.com/jsight/unofficial-pecron-api-rs/actions/runs/46123839850)
+  exposed that Git Bash passes Windows `RUNNER_TEMP` as `D:\\...`, which GNU tar
+  interprets as a remote archive host. `package-cli.sh` now converts paths with
+  `cygpath -u`; the contract test simulates this drive-letter case.
 - Verified the declared Rust 1.85 MSRV with both
   `cargo +1.85.0 check --offline --locked --no-default-features --lib` and
   `cargo +1.85.0 check --offline --locked --all-features --all-targets`.
@@ -798,10 +802,11 @@
   test jobs failed with exit code 101, and the add-on image build exposed a
   missing `README.md` in the Docker build context. The Dockerfile now copies the
   embedded README, and platform tests run serially with a failure summary for
-  the rerun. The `v0.1.0` tag workflow has not run; `.30` (CI) is in progress
-  and `.28` (release) is in progress behind `.30`. Commits `cae10a9`, `cec1b1f`,
-  `fac2d0d3`, `81170c6`, and `dbac6d4` are on `main`; no version tag or remote
-  release has been created.
+  the rerun. CI task `.30` passed. Release task `.28` has run once and exposed
+  the Windows drive-letter archive issue; the local fix and regression contract
+  pass, and the release workflow needs a retry on the updated commit. Commits
+  `cae10a9`, `cec1b1f`, `fac2d0d3`, `81170c6`, `dbac6d4`, and `b23aafc` are on
+  `main`.
 
 ### Hosted CI validation `.30` — 2026-11-28
 
@@ -859,17 +864,40 @@
   no-default-features library check, and the locked release build from
   `scripts/check-addon-build-context.sh`. `readelf` confirms the local vendored
   binary has no dynamic `libdbus` dependency. Local Docker access is unavailable,
-  so hosted CI must validate this replacement. Gate
-  `.30` remains failed awaiting revalidation.
+  so hosted CI must validate this replacement. Commit `b23aafc` is pushed. Run
+  [46122503211](https://github.com/jsight/unofficial-pecron-api-rs/actions/runs/46122503211)
+  attempt 1 passed both add-on images, Linux x86_64/aarch64, macOS x86_64/arm64,
+  Rust 1.85, and Linux quality. Its only failure was the Windows add-on MQTT
+  lifecycle test: the fake broker closed before observing MQTT DISCONNECT.
+  Attempt 2 reran the failed Windows job; the same MQTT test passed and the
+  workflow concluded successfully. This and the previous Windows pass indicate
+  an intermittent test timing failure, though its root cause is unproven. Gate
+  `.30` passed and the task is closed.
+
+### Versioned release validation `.28` — 2026-11-28
+
+- Pushed `v0.1.0` at the CI-validated `b23aafc` commit after confirming the
+  remote tag and GitHub Release were absent. Run
+  [46123839850](https://github.com/jsight/unofficial-pecron-api-rs/actions/runs/46123839850)
+  passed version validation, all five CLI builds and hardware-free test jobs,
+  and both amd64/aarch64 add-on images except for the Windows archive-creation
+  step. Windows compilation and tests succeeded. GNU tar treated the Git Bash
+  `D:\a\_temp` output path as a remote archive specification; the publish job
+  was skipped, so no GitHub Release or release assets were created.
+- Fixed `scripts/package-cli.sh` to translate Windows drive-letter output paths
+  through `cygpath -u`. Extended `scripts/test-cli-package.sh` with a mocked
+  `D:\a\_temp\pecron-release` conversion case and added the package contract
+  to Linux CI. The local package contract passes. The source tag currently
+  points at `b23aafc`; retry requires the updated fix commit and tag.
 
 **Research date:** 2026-11-27\
 **Workspace:** `unofficial-pecron-api-rs`\
 **Status:** Research and the GUR work breakdown are complete across 30 child
-tasks. Tasks `.1`–`.22`, `.24`–`.27`, and `.29` are closed. Local packaging,
-MSRV, artifact, and workflow-review gates for `.23` passed; it remains in
-progress until GitHub Actions and versioned release validations in `.30` and
-`.28` pass. Tasks `.30` and `.28` are in progress, with `.28` blocked by `.30`;
-parent acceptance remains open.
+tasks. Tasks `.1`–`.22`, `.24`–`.27`, `.29`, and `.30` are closed. `.23` has
+four gates passed and its cross-platform release gate failed on the Windows
+archive path issue; it remains in progress. `.28` has one failed artifact gate
+and one pending release-removal gate. The local fix and regression contract
+pass; both tasks await the hosted retry. Parent acceptance remains open.
 
 Release engineering follow-up is tracked by GUR tasks `.29` (initial commit),
 `.30` (cross-platform CI), and `.28` (versioned release pipeline). The release
@@ -1201,11 +1229,12 @@ does not block the library API or transport work.
 
 Every child task has at least one linked gate, and every task description
 includes upstream source/test references. The stored records contain 67 child
-gates plus one parent acceptance gate; 63 child gates are passed, three are
-pending, and the `.30` gate has a failed run awaiting revalidation. Tasks
-`.1`–`.22`, `.24`–`.27`, and `.29` are closed with their linked gates passed.
-`.23` has four local gates passed and one native CI/release gate pending; `.28`
-and `.30` are in progress, and the parent acceptance task remains open.
+gates plus one parent acceptance gate; 64 child gates are passed, two have
+failed, and one is pending. Tasks `.1`–`.22`, `.24`–`.27`, `.29`, and `.30` are
+closed with their linked gates passed. `.23` has four gates passed and one
+failed; `.28` has one failed release gate and one pending cleanup gate. Both
+remain in progress pending the hosted retry. The parent acceptance task remains
+open.
 
 | Task | Linked gate IDs | Gate intent |
 | --- | --- | --- |
@@ -1231,14 +1260,14 @@ and `.30` are in progress, and the parent acceptance task remains open.
 | `.20` | `gate-07c24495`, `gate-3f374c1a`, `gate-f8fd6f15` | Persistent energy behavior; corrected fake-clock/integration contracts; state-file security review |
 | `.21` | `gate-872297e1` | Offline fakes, fixtures and secret-safe tests |
 | `.22` | `gate-4ed8fb61`, `gate-c00fb10d`, `gate-4fea26e1` | Documentation/source review; feature-enabled examples; README doctests |
-| `.23` | `gate-e740d2b0` (pending), `gate-5d39d80f`, `gate-1371312d`, `gate-b8cfcbf0`, `gate-54bc169a` | Native CI/release validation; Cargo package; CLI archive; workflow review; MSRV |
+| `.23` | `gate-e740d2b0` (failed, revalidation needed), `gate-5d39d80f`, `gate-1371312d`, `gate-b8cfcbf0`, `gate-54bc169a` | Native CI/release validation; Cargo package; CLI archive; workflow review; MSRV |
 | `.24` | `gate-4dddf019`, `gate-b186061f`, `gate-57b5f7e4` | Legacy CLI unit-filter smoke; corrected executable CLI contracts; operator UX review (all passed) |
 | `.25` | `gate-48e6679e`, `gate-78abe8a8`, `gate-5c6627df`, `gate-10c6f961` | Legacy filter (superseded); keyboard/accessibility review; feature-enabled rendering/CLI contracts; fake pause/resume/poll-now monitor stream |
 | `.26` | `gate-dc404403`, `gate-d6f8ee9b`, `gate-e2d188c9` | Embedded API/docs; injected-client/stream/no-default contracts; credential/endpoint/lifecycle security |
 | `.27` | `gate-a97868f2`, `gate-37692480`, `gate-3c03878d`, `gate-ad496647` | Legacy smoke; fake broker reconnect/lifecycle; Supervisor schema and isolated build; package security (all passed) |
-| `.28` | `gate-b92eaf54`, `gate-28192a0d` | Temporary versioned release artifacts; release removal and 404 verification |
+| `.28` | `gate-b92eaf54` (failed, revalidation needed), `gate-28192a0d` (pending) | Temporary versioned release artifacts; release removal and 404 verification |
 | `.29` | `gate-a7158bd8` | Initial commit includes complete source and leaves a clean worktree |
-| `.30` | `gate-7db88c4b` (revalidation pending) | GitHub Actions quality/build/test matrix |
+| `.30` | `gate-7db88c4b` (passed) | GitHub Actions quality/build/test matrix |
 | Parent | `gate-5cf7acaa` | Full parity acceptance and child-gate closeout |
 
 The quality gates use fake HTTP/TCP/GATT/MQTT peers, fixed clocks and fixtures

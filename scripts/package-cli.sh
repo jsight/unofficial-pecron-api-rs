@@ -16,6 +16,12 @@ case "$target:$version" in
         exit 2
         ;;
 esac
+# Git Bash exposes runner.temp as a Windows drive path such as D:\a\_temp.
+# Convert it before passing the archive path to GNU tar, which otherwise treats
+# the drive-letter colon as a remote archive host.
+if command -v cygpath >/dev/null 2>&1; then
+    output_dir=$(cygpath -u "$output_dir")
+fi
 if [ ! -f "$binary" ]; then
     echo "CLI binary does not exist: $binary" >&2
     exit 1

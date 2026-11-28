@@ -65,4 +65,27 @@ if grep -Fxq pecron "$test_root/windows-archive-files.txt"; then
     echo "Windows archive contains a Unix-named executable" >&2
     exit 1
 fi
+
+# GitHub's Windows runner provides RUNNER_TEMP in drive-letter form. Simulate
+# Git Bash's cygpath conversion so the archive script receives a Windows path
+# with a colon and must normalize it before invoking tar.
+mkdir -p "$test_root/cygpath-bin" "$test_root/windows-drive-output"
+cat > "$test_root/cygpath-bin/cygpath" <<'EOF'
+#!/bin/sh
+if [ "$#" -ne 2 ] || [ "$1" != "-u" ] || [ "$2" != 'D:\a\_temp\pecron-release' ]; then
+    echo "unexpected cygpath invocation: $*" >&2
+    exit 2
+fi
+printf '%s\n' "$PECRON_TEST_OUTPUT"
+EOF
+chmod 0755 "$test_root/cygpath-bin/cygpath"
+PECRON_TEST_OUTPUT="$test_root/windows-drive-output" \
+    PATH="$test_root/cygpath-bin:$PATH" \
+    "$repo_root/scripts/package-cli.sh" \
+    x86_64-pc-windows-msvc v0.1.0 \
+    "$test_root/bin/pecron.exe" 'D:\a\_temp\pecron-release'
+windows_drive_archive="$test_root/windows-drive-output/pecron-v0.1.0-x86_64-pc-windows-msvc.tar.gz"
+test -f "$windows_drive_archive"
+tar -tzf "$windows_drive_archive" > "$test_root/windows-drive-archive-files.txt"
+grep -Fxq pecron.exe "$test_root/windows-drive-archive-files.txt"
 printf 'CLI archive contents and executable contract passed\n'
