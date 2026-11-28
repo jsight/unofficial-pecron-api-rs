@@ -173,6 +173,7 @@ fn display_quality_maps_partial_stale_offline_source_and_observation_age() {
             primary_source: None,
             quality: Some(TelemetryQuality::Partial),
             observed_at: Some(Instant::now() - Duration::from_millis(250)),
+            cloud_availability: None,
             outcomes: vec![crate::transport::selection::SourceOutcome {
                 source: TransportKind::Wifi,
                 attempted: true,
@@ -194,6 +195,7 @@ fn display_quality_maps_partial_stale_offline_source_and_observation_age() {
             primary_source: Some(TransportKind::CloudMqtt),
             quality: Some(TelemetryQuality::Stale),
             observed_at: Some(Instant::now() - Duration::from_secs(200)),
+            cloud_availability: None,
             outcomes: vec![],
         },
     );
@@ -208,6 +210,7 @@ fn display_quality_maps_partial_stale_offline_source_and_observation_age() {
             primary_source: None,
             quality: None,
             observed_at: None,
+            cloud_availability: None,
             outcomes: vec![],
         },
     );
@@ -215,6 +218,51 @@ fn display_quality_maps_partial_stale_offline_source_and_observation_age() {
     let json: Value = serde_json::from_str(&serde_json::to_string(&partial).unwrap()).unwrap();
     assert_eq!(json["quality"], "partial");
     assert_eq!(json["source"], "wifi");
+}
+
+#[tokio::test]
+async fn cloud_offline_status_preserves_successful_ble_telemetry_and_source() {
+    let availability = Arc::new(crate::CloudAvailabilityCache::default());
+    availability
+        .record_account_status("BLE-OFFLINE", false)
+        .await;
+    availability
+        .record_rest_status("BLE-OFFLINE", Some(false))
+        .await;
+    let source = Arc::new(FakeSource::scripted(
+        TransportKind::Ble,
+        [Some(telemetry_payload())],
+    ));
+    let coordinator = Arc::new(
+        TransportCoordinator::new(
+            TransportPolicy::new(TransportMode::Automatic, Duration::from_secs(70)).unwrap(),
+            "E1500LFP",
+            vec![source],
+        )
+        .unwrap()
+        .with_cloud_availability(availability),
+    );
+    let monitor = Monitor::new(
+        MonitorPolicy::new(Duration::from_secs(70), TransportMode::Automatic).unwrap(),
+        vec![MonitorDevice::new(
+            device("BLE-OFFLINE", "E1500LFP"),
+            coordinator,
+        )],
+    )
+    .unwrap();
+
+    let snapshot = monitor.poll_once().await.unwrap();
+    let status = &snapshot.devices[0];
+    assert_eq!(status.quality, MonitorQuality::Telemetry);
+    assert_eq!(status.source, Some(TransportKind::Ble));
+    assert_eq!(
+        status.cloud_availability.as_ref().unwrap().online,
+        Some(false)
+    );
+    let rendered = snapshot.to_human();
+    assert!(rendered.contains("Connection: BLE"));
+    assert!(rendered.contains("Cloud:         OFFLINE (local telemetry available)"));
+    assert!(!rendered.contains("Connection: UNKNOWN"));
 }
 
 #[test]

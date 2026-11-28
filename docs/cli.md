@@ -25,6 +25,13 @@ devices can be assigned a LAN IP manually. Interactive setup can also scan BLE
 and match advertisements by device-key suffix. The selected `--mode` is saved
 to the config.
 
+Authenticated Wi-Fi addresses found during setup are marked for discovery and
+recovery. A manually entered LAN IP stays pinned. If an auto-discovered address
+is missing, the monitor scans at startup; after five consecutive TCP connection
+failures it may rescan, with at least 60 seconds between scans. A replacement
+address is saved only after the Pecron handshake succeeds. If rediscovery
+fails, the normal BLE/MQTT/REST fallback order remains available.
+
 If the read-only `getAuthKey` route fails, interactive setup asks before trying
 the upstream `regenerateAuthKey` fallback because rotation may invalidate keys
 cached by other clients. Noninteractive setup keeps rotation disabled unless
@@ -53,7 +60,7 @@ pecron diagnose --json
 `status` gathers one snapshot; `status --watch` and `monitor` poll
 continuously. Interactive monitors accept Enter to request a clean shutdown.
 For noninteractive use, the process remains active until it receives a process
-stop signal. Status collection is read-only. The JSON monitor output includes
+stop signal. The JSON monitor output includes
 normalized telemetry, selected transport, data quality, observation age and
 raw fields with sensitive keys removed.
 
@@ -111,10 +118,22 @@ local-only mode may use a shorter configured interval. The status monitor
 keeps the configured device order and reports offline or stale devices rather
 than silently substituting an unrelated account device.
 
+When the MQTT session connects, `auto` and `cloud` monitoring temporarily set
+the writable cloud TSL property `high_frequency_reporting` to `3` for eligible
+online devices, then restore it to `0` after the initial reporting warm-up.
+Known no-op E3600 and E3600LFP models and devices already known offline are
+skipped. Writes use cloud REST only and do not run in local, REST-only, or
+MQTT-only modes. The default warm-up window is 60 seconds; set
+`high_frequency_warmup_seconds: 0` in the config to disable it (maximum 3600).
+One-shot status restores the setting as soon as collection ends; watch and TUI
+restore it when the window expires or monitoring stops.
+
 ## Explicit controls
 
-Writes are never part of status, monitoring, setup, diagnostics or control
-discovery. Select exactly one device and specify the desired property/value:
+Device control writes are never part of status, setup, diagnostics or control
+discovery. In `auto` and `cloud` monitor modes, the transient reporting policy
+described above is the only automatic cloud write. Select exactly one device
+and specify the desired property/value for a device control:
 
 ```sh
 pecron set --device E1500 --ac on

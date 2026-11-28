@@ -558,6 +558,33 @@ impl TuiState {
                 ),
             ]),
         ];
+        if let Some(cloud) = &status.cloud_availability {
+            let online = match cloud.online {
+                Some(true) => "online",
+                Some(false) => "offline",
+                None => "unknown",
+            };
+            let mqtt = match cloud.mqtt_connected {
+                Some(true) => "connected",
+                Some(false) => "disconnected",
+                None => "unknown",
+            };
+            lines.push(Line::from(format!("Cloud {online} · MQTT {mqtt}")));
+            if cloud.online == Some(false) && status.telemetry.is_none() {
+                lines.push(Line::from(
+                    "Check station power and its Wi-Fi connection; local status is unavailable.",
+                ));
+            } else if cloud.online == Some(false) {
+                lines.push(Line::from(
+                    "Cloud is offline; the displayed local telemetry is still usable.",
+                ));
+            }
+            if let Some(code) = cloud.system_error_code {
+                lines.push(Line::from(format!(
+                    "Pecron system code {code} (message omitted)"
+                )));
+            }
+        }
         if let Some(telemetry) = &status.telemetry {
             lines.extend([
                 Line::from(format!(
@@ -654,6 +681,26 @@ impl TuiState {
             )),
             Line::from("Source attempts (error bodies are intentionally omitted):"),
         ];
+        if let Some(cloud) = &status.cloud_availability {
+            lines.push(Line::from(format!(
+                "Cloud availability: {} · MQTT session: {}",
+                cloud.online.map_or("unknown", |online| if online {
+                    "online"
+                } else {
+                    "offline"
+                }),
+                cloud
+                    .mqtt_connected
+                    .map_or("unknown", |connected| if connected {
+                        "connected"
+                    } else {
+                        "disconnected"
+                    })
+            )));
+            if let Some(code) = cloud.system_error_code {
+                lines.push(Line::from(format!("Sanitized Pecron system code: {code}")));
+            }
+        }
         if status.source_outcomes.is_empty() {
             lines.push(Line::from("  No source attempts have completed."));
         }
@@ -1525,6 +1572,7 @@ mod tests {
                 product_name: "E1500".into(),
                 model: "E1500LFP".into(),
                 source: Some(TransportKind::Wifi),
+                cloud_availability: None,
                 quality: MonitorQuality::Telemetry,
                 observed_age_seconds: Some(3),
                 telemetry: Some(DeviceTelemetry {
@@ -1767,5 +1815,34 @@ mod tests {
         assert!(rendered.contains("OFFLINE"));
         assert!(rendered.contains("No telemetry received"));
         assert!(rendered.contains("UNKNOWN"));
+    }
+
+    #[test]
+    fn cloud_offline_diagnostics_keep_local_source_and_omit_cloud_messages() {
+        let mut snapshot = sample_snapshot();
+        snapshot.devices[0].cloud_availability =
+            Some(crate::transport::selection::CloudAvailabilitySnapshot {
+                online: Some(false),
+                mqtt_connected: Some(false),
+                system_error_code: Some(4021),
+            });
+        let mut state = TuiState::new(Duration::from_secs(70), 20);
+        state.update_snapshot(snapshot);
+        state.view = View::Details;
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|frame| state.render(frame)).unwrap();
+        let details = buffer_lines(&terminal).join("\n");
+        assert!(details.contains("Cloud offline · MQTT disconnected"));
+        assert!(
+            details.contains("Cloud is offline; the displayed local telemetry is still usable.")
+        );
+        assert!(details.contains("Wi-Fi (TELEMETRY)"));
+
+        state.view = View::Diagnostics;
+        terminal.draw(|frame| state.render(frame)).unwrap();
+        let diagnostics = buffer_lines(&terminal).join("\n");
+        assert!(diagnostics.contains("Cloud availability: offline · MQTT session: disconnected"));
+        assert!(diagnostics.contains("Sanitized Pecron system code: 4021"));
+        assert!(!diagnostics.contains("device offline"));
     }
 }

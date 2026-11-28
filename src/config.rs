@@ -11,7 +11,10 @@ use std::{
     io::Write,
     net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -21,10 +24,15 @@ use tokio::{net::TcpStream, task::JoinSet, time::timeout};
 
 use crate::{
     CloudClient, Device, PecronError, Region, Result, SecretString,
-    transport::{selection::TransportMode, tcp::LocalTcpTransport},
+    transport::{
+        selection::{LanAddressPersister, TransportMode, WifiAddressDiscovery},
+        tcp::LocalTcpTransport,
+    },
 };
 
 const DEFAULT_POLL_INTERVAL: u64 = 70;
+/// Default time to request faster cloud MQTT reports during monitor startup.
+pub const DEFAULT_HIGH_FREQUENCY_WARMUP_SECONDS: u64 = 60;
 const DEFAULT_PORT: u16 = 6607;
 const MAX_SCAN_HOSTS: u32 = 256;
 const MIN_CLOUD_POLL_INTERVAL: u64 = 63;
@@ -59,6 +67,8 @@ pub struct AppConfig {
     pub region: ConfigRegion,
     pub devices: Vec<ConfigDevice>,
     pub poll_interval: u64,
+    /// Temporary cloud MQTT reporting boost duration; zero disables it.
+    pub high_frequency_warmup_seconds: u64,
     pub transport: TransportMode,
     pub alerts: AlertConfig,
     #[serde(rename = "homeassistant")]
@@ -79,6 +89,7 @@ impl Default for AppConfig {
             region: ConfigRegion::default(),
             devices: Vec::new(),
             poll_interval: DEFAULT_POLL_INTERVAL,
+            high_frequency_warmup_seconds: DEFAULT_HIGH_FREQUENCY_WARMUP_SECONDS,
             transport: TransportMode::Automatic,
             alerts: AlertConfig::default(),
             home_assistant: HomeAssistantConfig::default(),
@@ -102,6 +113,10 @@ pub struct ConfigDevice {
     pub model: Option<String>,
     pub auth_key: Option<SecretString>,
     pub lan_ip: Option<IpAddr>,
+    /// Rescan and replace `lan_ip` when TCP recovery fails. Existing configs
+    /// default to pinned addresses; setup discovery opts this in explicitly.
+    #[serde(alias = "auto_discover_lan")]
+    pub auto_discover: bool,
     pub ble_address: Option<String>,
     #[serde(rename = "ble")]
     pub ble_enabled: bool,
@@ -294,6 +309,11 @@ impl AppConfig {
 
     /// Reject incomplete or ambiguous settings before saving or connecting.
     pub fn validate(&self) -> Result<()> {
+        if self.high_frequency_warmup_seconds > 3_600 {
+            return Err(PecronError::InvalidInput(
+                "high_frequency_warmup_seconds must be between 0 and 3600".into(),
+            ));
+        }
         if self.poll_interval == 0 || self.poll_interval > 86_400 {
             return Err(PecronError::InvalidInput(
                 "poll_interval must be between 1 and 86400 seconds".into(),
@@ -483,6 +503,7 @@ pub fn select_bound_devices(
         }) {
             config.auth_key.clone_from(&prior.auth_key);
             config.lan_ip = prior.lan_ip;
+            config.auto_discover = prior.auto_discover;
             config.ble_address.clone_from(&prior.ble_address);
             config.ble_enabled = prior.ble_enabled;
             config.tsl_cache.clone_from(&prior.tsl_cache);
@@ -523,11 +544,15 @@ pub async fn prepare_config_device(
 #[derive(Debug, Clone)]
 pub struct ConfigStore {
     path: PathBuf,
+    discovery_save_lock: Arc<std::sync::Mutex<()>>,
 }
 
 impl ConfigStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            discovery_save_lock: Arc::new(std::sync::Mutex::new(())),
+        }
     }
 
     /// Platform default under XDG config, `~/.config`, or APPDATA.
@@ -641,6 +666,30 @@ impl ConfigStore {
             let _ = fs::remove_file(temp_path);
         }
         result
+    }
+
+    /// Persist a LAN address only after the device authenticated during
+    /// discovery. This uses the same validation and atomic-save path as setup.
+    pub fn save_discovered_lan_ip(&self, device_key: &str, address: IpAddr) -> Result<()> {
+        let _guard = self
+            .discovery_save_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut config = self.load()?;
+        let device = config
+            .devices
+            .iter_mut()
+            .find(|device| device.device_key.eq_ignore_ascii_case(device_key))
+            .ok_or_else(|| PecronError::DeviceNotFound("configured device not found".into()))?;
+        device.lan_ip = Some(address);
+        device.auto_discover = true;
+        self.save(&config)
+    }
+}
+
+impl LanAddressPersister for ConfigStore {
+    fn persist_verified_address(&self, device_key: &str, address: IpAddr) -> Result<()> {
+        self.save_discovered_lan_ip(device_key, address)
     }
 }
 
@@ -782,6 +831,46 @@ impl DeviceAuthenticator for TcpDeviceAuthenticator {
     }
 }
 
+/// Authenticated address discovery for one configured device, using the same
+/// bounded scanner and passive handshake as setup.
+pub struct AuthenticatedWifiAddressDiscovery {
+    device: ConfigDevice,
+    scanner: Arc<dyn LanScanner>,
+    authenticator: Arc<dyn DeviceAuthenticator>,
+}
+
+impl AuthenticatedWifiAddressDiscovery {
+    pub fn new(
+        device: ConfigDevice,
+        scanner: Arc<dyn LanScanner>,
+        authenticator: Arc<dyn DeviceAuthenticator>,
+    ) -> Self {
+        Self {
+            device,
+            scanner,
+            authenticator,
+        }
+    }
+}
+
+#[async_trait]
+impl WifiAddressDiscovery for AuthenticatedWifiAddressDiscovery {
+    async fn discover_address(&self, device_key: &str) -> Result<Option<IpAddr>> {
+        if !self.device.device_key.eq_ignore_ascii_case(device_key) {
+            return Ok(None);
+        }
+        Ok(discover_lan_devices(
+            std::slice::from_ref(&self.device),
+            self.scanner.as_ref(),
+            self.authenticator.as_ref(),
+        )
+        .await?
+        .into_iter()
+        .next()
+        .map(|(_, address)| address))
+    }
+}
+
 /// Match configured auth keys against discovered TCP candidates. Devices
 /// without keys are skipped, and each candidate can match at most once.
 pub async fn discover_lan_devices(
@@ -915,6 +1004,7 @@ mod tests {
             device_key: "aabbccddeeff".into(),
             auth_key: Some(SecretString::new("MDEyMzQ1Njc4OWFiY2RlZg==")),
             lan_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 9))),
+            auto_discover: true,
             ble_enabled: true,
             ..ConfigDevice::default()
         }];
@@ -924,6 +1014,7 @@ mod tests {
         assert_eq!(selected[0].product_name.as_deref(), Some("E1500 LFP"));
         assert!(selected[0].auth_key.is_some());
         assert_eq!(selected[0].lan_ip, existing[0].lan_ip);
+        assert!(selected[0].auto_discover);
         assert!(selected[0].ble_enabled);
         assert!(select_bound_devices(&account_devices, &["unbound".into()], &[]).is_err());
         assert!(
@@ -1006,6 +1097,10 @@ restore_outputs_after_shutdown:
 "#;
         let config: AppConfig = serde_norway::from_str(yaml).unwrap();
         config.validate().unwrap();
+        assert_eq!(
+            config.high_frequency_warmup_seconds,
+            DEFAULT_HIGH_FREQUENCY_WARMUP_SECONDS
+        );
         assert!(config.devices[0].ble_enabled);
         assert_eq!(config.devices[0].tsl_cache.as_ref().unwrap().len(), 1);
         assert_eq!(
@@ -1028,6 +1123,19 @@ restore_outputs_after_shutdown:
         assert!(saved.contains("mqtt_user: monitor"));
         assert!(saved.contains("energy_sensors: true"));
         assert!(saved.contains("energy_max_gap_seconds: 321.5"));
+    }
+
+    #[test]
+    fn high_frequency_warmup_window_defaults_and_is_bounded() {
+        let mut config = AppConfig::default();
+        assert_eq!(config.high_frequency_warmup_seconds, 60);
+        config.validate().unwrap();
+        config.high_frequency_warmup_seconds = 0;
+        config.validate().unwrap();
+        config.high_frequency_warmup_seconds = 3_600;
+        config.validate().unwrap();
+        config.high_frequency_warmup_seconds = 3_601;
+        assert!(config.validate().is_err());
     }
 
     #[test]
@@ -1066,6 +1174,27 @@ restore_outputs_after_shutdown:
                 0o600
             );
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn discovered_lan_address_uses_config_store_and_preserves_other_settings() {
+        let dir = temp_dir();
+        let path = dir.join("config.yaml");
+        let store = ConfigStore::new(&path);
+        let mut config = sample();
+        config.devices[0].lan_ip = Some("192.168.1.10".parse().unwrap());
+        store.save(&config).unwrap();
+
+        let replacement = "192.168.1.60".parse().unwrap();
+        store.save_discovered_lan_ip("DK", replacement).unwrap();
+        let saved = store.load().unwrap();
+        assert_eq!(saved.devices[0].lan_ip, Some(replacement));
+        assert!(saved.devices[0].auto_discover);
+        assert_eq!(
+            saved.devices[0].auth_key.as_ref().unwrap().expose_secret(),
+            "MDEyMzQ1Njc4OWFiY2RlZg=="
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

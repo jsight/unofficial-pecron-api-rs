@@ -24,6 +24,7 @@ pub mod telemetry;
 pub mod transport;
 #[cfg(feature = "tui")]
 pub(crate) mod tui;
+pub mod warmup;
 
 #[cfg(feature = "tui")]
 pub(crate) use monitor::MonitorControl;
@@ -55,11 +56,11 @@ pub use cloud_auth::{
 #[cfg(feature = "ble")]
 pub use config::match_ble_advertisement;
 pub use config::{
-    AlertConfig, AlertEndpointConfig, AppConfig, ConfigDevice, ConfigRegion, ConfigStore,
-    DeviceAuthenticator, HomeAssistantConfig, Ipv4Subnet, LanScanner, RestoreOutputsConfig,
-    RuleConfig, RuleStateConfig, TcpDeviceAuthenticator, TcpLanScanner, TelegramAlertConfig,
-    discover_lan_devices, prepare_config_device, scan_lan_tcp, select_bound_devices,
-    verify_lan_device,
+    AlertConfig, AlertEndpointConfig, AppConfig, AuthenticatedWifiAddressDiscovery, ConfigDevice,
+    ConfigRegion, ConfigStore, DEFAULT_HIGH_FREQUENCY_WARMUP_SECONDS, DeviceAuthenticator,
+    HomeAssistantConfig, Ipv4Subnet, LanScanner, RestoreOutputsConfig, RuleConfig, RuleStateConfig,
+    TcpDeviceAuthenticator, TcpLanScanner, TelegramAlertConfig, discover_lan_devices,
+    prepare_config_device, scan_lan_tcp, select_bound_devices, verify_lan_device,
 };
 #[cfg(feature = "ble")]
 pub use controls::BleControlBackend;
@@ -102,9 +103,16 @@ pub use telemetry::{
     DeviceTelemetry, SENSOR_FIELD_MAPPINGS, SensorFieldMapping, supports_any_tsl_code,
 };
 pub use transport::selection::{
-    CloudRestStatusSource, CoordinatedStatus, MqttStatusCache, SourceObservation, SourceOutcome,
-    StatusSource, TelemetryQuality, TransportCoordinator, TransportKind, TransportMode,
-    TransportPolicy, WifiTcpStatusSource,
+    CloudAvailabilityCache, CloudAvailabilitySnapshot, CloudRestStatusSource, CoordinatedStatus,
+    LanAddressPersister, MqttStatusCache, RecoveringWifiStatusSource, SourceObservation,
+    SourceOutcome, StatusSource, TcpWifiStatusSourceFactory, TelemetryQuality,
+    TransportCoordinator, TransportKind, TransportMode, TransportPolicy, WifiAddressDiscovery,
+    WifiRecoveryPolicy, WifiStatusSourceFactory, WifiTcpStatusSource,
+};
+pub use warmup::{
+    CloudHighFrequencyReportingControl, HighFrequencyReportingControl, HighFrequencyWarmupPolicy,
+    HighFrequencyWarmupReport, HighFrequencyWarmupSession, HighFrequencyWarmupTarget,
+    high_frequency_reporting_effective,
 };
 
 #[cfg(feature = "ble")]
@@ -115,7 +123,9 @@ pub use transport::selection::BleStatusSource;
 pub mod prelude {
     #[cfg(feature = "ble")]
     pub use crate::transport::selection::BleStatusSource;
-    pub use crate::transport::selection::{SourceObservation, StatusSource};
+    pub use crate::transport::selection::{
+        CloudAvailabilityCache, SourceObservation, StatusSource,
+    };
     pub use crate::{
         AppConfig, CloudClient, CloudCredentialSource, CloudCredentials, CloudTokens,
         CommandResult, ConfigDevice, ConfigStore, ControlBackend, ControlRouter, Device,

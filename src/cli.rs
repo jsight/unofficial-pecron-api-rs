@@ -20,20 +20,24 @@ use crate::{
     MonitorSnapshot, PecronError, PropertyValue, Region, Result, TransportCoordinator,
     TransportMode, TransportPolicy, TslProperty,
     config::{
-        ConfigDevice, ConfigRegion, ConfigStore, Ipv4Subnet, TcpDeviceAuthenticator, TcpLanScanner,
-        detect_default_lan_subnet, discover_lan_devices,
+        AuthenticatedWifiAddressDiscovery, ConfigDevice, ConfigRegion, ConfigStore, Ipv4Subnet,
+        TcpDeviceAuthenticator, TcpLanScanner, detect_default_lan_subnet, discover_lan_devices,
     },
     controls::{CloudRestControlBackend, WifiControlBackend, control_datapoints_with_overrides},
     diagnostics::DiagnosticReport,
-    transport::selection::{CloudRestStatusSource, StatusSource, WifiTcpStatusSource},
+    transport::selection::{
+        CloudRestStatusSource, MqttStatusCache, RecoveringWifiStatusSource, StatusSource,
+        TcpWifiStatusSourceFactory,
+    },
     transport::tcp::LocalTcpTransport,
+    warmup::{HighFrequencyWarmupSession, HighFrequencyWarmupTarget},
 };
 
 #[cfg(feature = "cloud-mqtt")]
-use crate::CloudTokens;
+use crate::warmup::{CloudHighFrequencyReportingControl, HighFrequencyWarmupPolicy};
 
 #[cfg(feature = "cloud-mqtt")]
-use crate::transport::selection::MqttStatusCache;
+use crate::CloudTokens;
 
 #[cfg(feature = "cloud-mqtt")]
 use crate::cloud::mqtt::{CloudMqttConfig, CloudMqttHandle, CloudMqttSession};
@@ -996,6 +1000,7 @@ fn apply_lan_discoveries(config: &mut AppConfig, found: Vec<(String, std::net::I
             .find(|device| device.device_key.eq_ignore_ascii_case(&device_key))
         {
             device.lan_ip = Some(address);
+            device.auto_discover = true;
         }
     }
 }
@@ -1277,6 +1282,7 @@ async fn run_diagnostics(cli: &Cli) -> Result<()> {
             .ok()
             .and_then(|outcome| match outcome {
                 MonitorRunOutcome::Complete(snapshot) => snapshot,
+                #[cfg(feature = "tui")]
                 MonitorRunOutcome::Reconfigure => None,
             })
     } else {
@@ -1914,6 +1920,7 @@ async fn run_tui_setup(cli: &Cli) -> Result<TuiSetupOutcome> {
 
 enum MonitorRunOutcome {
     Complete(Option<MonitorSnapshot>),
+    #[cfg(feature = "tui")]
     Reconfigure,
 }
 
@@ -1932,6 +1939,7 @@ async fn run_tui_command(cli: &Cli, force_setup: bool, refresh_seconds: Option<u
         }
         match run_monitor_mode(cli, true, false, true, refresh_seconds).await? {
             MonitorRunOutcome::Complete(_) => return Ok(()),
+            #[cfg(feature = "tui")]
             MonitorRunOutcome::Reconfigure => setup_requested = true,
         }
     }
@@ -2017,6 +2025,27 @@ async fn run_monitor_mode(
             "no devices are available; run `pecron setup` or select an account device".into(),
         ));
     }
+
+    let mqtt_cache = Arc::new(MqttStatusCache::default());
+    let cloud_availability = mqtt_cache.cloud_availability();
+    for (device, _, account_bound) in &selected {
+        if !account_bound {
+            continue;
+        }
+        cloud_availability
+            .record_account_status(&device.device_key, device.online)
+            .await;
+        if !device.online {
+            if let Some(client) = &cloud {
+                if let Ok(online) = client.lock().await.is_device_online(device).await {
+                    cloud_availability
+                        .record_rest_status(&device.device_key, online)
+                        .await;
+                }
+            }
+        }
+    }
+
     if matches!(
         mode,
         TransportMode::WifiOnly | TransportMode::BleOnly | TransportMode::MqttOnly
@@ -2028,8 +2057,6 @@ async fn run_monitor_mode(
         ));
     }
 
-    #[cfg(feature = "cloud-mqtt")]
-    let mqtt_cache = Arc::new(MqttStatusCache::default());
     #[cfg(feature = "cloud-mqtt")]
     let cloud_devices = selected
         .iter()
@@ -2062,7 +2089,42 @@ async fn run_monitor_mode(
         .unwrap_or(70);
     let transport_policy = TransportPolicy::new(mode, Duration::from_secs(poll_seconds))?;
     let monitor_policy = MonitorPolicy::new(Duration::from_secs(poll_seconds), mode)?;
+    let runtime_subnet = detect_default_lan_subnet();
+    let lan_address_persister: Option<Arc<dyn crate::transport::selection::LanAddressPersister>> =
+        if config.is_some() {
+            config_store(cli).ok().map(|store| {
+                Arc::new(store) as Arc<dyn crate::transport::selection::LanAddressPersister>
+            })
+        } else {
+            None
+        };
     let mut monitor_devices = Vec::with_capacity(selected.len());
+    let mut warmup_targets = Vec::new();
+    for (device, configured, account_bound) in &selected {
+        if !account_bound {
+            continue;
+        }
+        let model = configured
+            .as_ref()
+            .and_then(|configured| {
+                configured
+                    .model
+                    .as_ref()
+                    .or(configured.product_name.as_ref())
+            })
+            .filter(|model| !model.is_empty())
+            .cloned()
+            .unwrap_or_else(|| device.product_name.clone());
+        let online = cloud_availability
+            .snapshot(&device.device_key)
+            .await
+            .and_then(|snapshot| snapshot.online);
+        warmup_targets.push(HighFrequencyWarmupTarget {
+            device: device.clone(),
+            model,
+            online,
+        });
+    }
     for (device, configured, account_bound) in selected {
         let model = configured
             .as_ref()
@@ -2078,11 +2140,33 @@ async fn run_monitor_mode(
         let mut sources: Vec<Arc<dyn StatusSource>> = Vec::new();
         if mode_uses_wifi(mode) {
             if let Some(configured) = configured.as_ref() {
-                if let (Some(ip), Some(key)) = (configured.lan_ip, configured.auth_key.as_ref()) {
-                    sources.push(Arc::new(WifiTcpStatusSource::for_model(
-                        ip.to_string(),
+                if let Some(key) = configured.auth_key.as_ref().filter(|key| !key.is_empty()) {
+                    let discovery = runtime_subnet.map(|subnet| {
+                        let scanner = Arc::new(TcpLanScanner {
+                            subnet,
+                            timeout_each: Duration::from_millis(350),
+                        });
+                        let authenticator = Arc::new(TcpDeviceAuthenticator {
+                            timeout: Duration::from_secs(3),
+                        });
+                        Arc::new(AuthenticatedWifiAddressDiscovery::new(
+                            configured.clone(),
+                            scanner,
+                            authenticator,
+                        ))
+                            as Arc<dyn crate::transport::selection::WifiAddressDiscovery>
+                    });
+                    let factory = Arc::new(TcpWifiStatusSourceFactory::new(
                         key.expose_secret(),
-                        &model,
+                        model.clone(),
+                    ));
+                    sources.push(Arc::new(RecoveringWifiStatusSource::new(
+                        device.device_key.clone(),
+                        configured.lan_ip,
+                        configured.auto_discover,
+                        discovery,
+                        factory,
+                        lan_address_persister.clone(),
                     )?));
                 }
             }
@@ -2137,14 +2221,69 @@ async fn run_monitor_mode(
                 device.device_key
             )));
         }
-        let coordinator = Arc::new(TransportCoordinator::new(
-            transport_policy.clone(),
-            model.clone(),
-            sources,
-        )?);
+        let coordinator = Arc::new(
+            TransportCoordinator::new(transport_policy.clone(), model.clone(), sources)?
+                .with_cloud_availability(cloud_availability.clone()),
+        );
         monitor_devices.push(MonitorDevice::new(device, coordinator).with_model(model));
     }
     let monitor = Monitor::new(monitor_policy, monitor_devices)?;
+    #[cfg(feature = "cloud-mqtt")]
+    let warmup = {
+        let duration = config
+            .as_ref()
+            .map(|config| config.high_frequency_warmup_seconds)
+            .unwrap_or(crate::DEFAULT_HIGH_FREQUENCY_WARMUP_SECONDS);
+        if high_frequency_warmup_mode(mode) && mqtt.is_some() && duration > 0 {
+            if let Some(client) = &cloud {
+                // MQTT may need a short TLS/WebSocket handshake. Do not issue the
+                // cloud write unless the event bridge has observed Connected.
+                let connected = if cloud_availability.mqtt_connected().await == Some(true) {
+                    true
+                } else {
+                    tokio::time::timeout(Duration::from_secs(3), async {
+                        loop {
+                            if cloud_availability.mqtt_connected().await == Some(true) {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    })
+                    .await
+                    .is_ok()
+                };
+                if high_frequency_warmup_allowed(mode, connected) {
+                    let control = Arc::new(CloudHighFrequencyReportingControl::new(client.clone()));
+                    let session = HighFrequencyWarmupSession::start(
+                        HighFrequencyWarmupPolicy {
+                            enabled: true,
+                            duration: Duration::from_secs(duration),
+                            ..HighFrequencyWarmupPolicy::default()
+                        },
+                        warmup_targets,
+                        control,
+                    )
+                    .await?;
+                    let report = session.report();
+                    if report.enabled_devices > 0 || report.enable_failures > 0 {
+                        eprintln!(
+                            "Cloud MQTT reporting warm-up: {} enabled, {} request(s) failed",
+                            report.enabled_devices, report.enable_failures
+                        );
+                    }
+                    Some(session)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    #[cfg(not(feature = "cloud-mqtt"))]
+    let warmup: Option<HighFrequencyWarmupSession> = None;
     let mut alerts = AlertManager::new(
         config
             .as_ref()
@@ -2163,6 +2302,8 @@ async fn run_monitor_mode(
                     .as_ref()
                     .and_then(|config| config.alerts.low_battery_percent)
                     .unwrap_or(20),
+                warmup,
+                cloud_availability.clone(),
             )
             .await
             .map(|exit| match exit {
@@ -2172,17 +2313,25 @@ async fn run_monitor_mode(
         }
         #[cfg(not(feature = "tui"))]
         {
-            let _ = (monitor, alerts, poll_seconds);
+            let _ = (monitor, alerts, poll_seconds, warmup, cloud_availability);
             Err(PecronError::InvalidInput(
                 "rebuild with the tui feature to use the live dashboard".into(),
             ))
         }
     } else if watch_mode {
-        run_monitor_stream(monitor, &mut alerts, cli.json, emit_output)
-            .await
-            .map(|()| MonitorRunOutcome::Complete(None))
+        run_monitor_stream(
+            monitor,
+            &mut alerts,
+            cli.json,
+            emit_output,
+            warmup,
+            cloud_availability,
+        )
+        .await
+        .map(|()| MonitorRunOutcome::Complete(None))
     } else {
-        match monitor.status_once().await {
+        let status = run_monitor_status_once(monitor, warmup, cloud_availability).await;
+        match status {
             Ok(snapshot) => {
                 if emit_output {
                     deliver_snapshot_alerts(&mut alerts, &snapshot).await;
@@ -2229,14 +2378,95 @@ fn mode_uses_rest(mode: TransportMode) -> bool {
     )
 }
 
+#[cfg(feature = "cloud-mqtt")]
+fn high_frequency_warmup_mode(mode: TransportMode) -> bool {
+    matches!(mode, TransportMode::Automatic | TransportMode::CloudOnly)
+}
+
+#[cfg(feature = "cloud-mqtt")]
+fn high_frequency_warmup_allowed(mode: TransportMode, mqtt_connected: bool) -> bool {
+    high_frequency_warmup_mode(mode) && mqtt_connected
+}
+
+fn log_warmup_cleanup(report: crate::HighFrequencyWarmupReport) {
+    if report.restored_devices > 0 || report.restore_failures > 0 {
+        eprintln!(
+            "Cloud MQTT reporting warm-up complete: {} device(s) restored, {} restore request(s) failed",
+            report.restored_devices, report.restore_failures
+        );
+    }
+}
+
+async fn run_warmup_until_shutdown(
+    warmup: HighFrequencyWarmupSession,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    cloud_availability: Arc<crate::CloudAvailabilityCache>,
+) {
+    let deadline = warmup.deadline();
+    let mut connection_check = tokio::time::interval(Duration::from_millis(100));
+    connection_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    while !*shutdown.borrow() {
+        tokio::select! {
+            _ = async {
+                match deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => break,
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            _ = connection_check.tick() => {
+                if cloud_availability.mqtt_connected().await == Some(false) {
+                    break;
+                }
+            }
+        }
+    }
+    log_warmup_cleanup(warmup.finish().await);
+}
+
+async fn run_monitor_status_once(
+    monitor: Monitor,
+    warmup: Option<HighFrequencyWarmupSession>,
+    cloud_availability: Arc<crate::CloudAvailabilityCache>,
+) -> Result<MonitorSnapshot> {
+    let (shutdown, receiver) = tokio::sync::watch::channel(false);
+    let warmup_task = warmup.map(|warmup| {
+        tokio::spawn(run_warmup_until_shutdown(
+            warmup,
+            receiver,
+            cloud_availability,
+        ))
+    });
+    let status = monitor.status_once().await;
+    let _ = shutdown.send(true);
+    if let Some(task) = warmup_task {
+        task.await
+            .map_err(|_| PecronError::Transport("reporting warm-up task failed".into()))?;
+    }
+    status
+}
+
 async fn run_monitor_stream(
     monitor: Monitor,
     alerts: &mut AlertManager,
     json_output: bool,
     emit_output: bool,
+    warmup: Option<HighFrequencyWarmupSession>,
+    cloud_availability: Arc<crate::CloudAvailabilityCache>,
 ) -> Result<()> {
     let (shutdown, receiver) = tokio::sync::watch::channel(false);
     let (snapshots, mut snapshot_receiver) = tokio::sync::mpsc::channel(2);
+    let warmup_task = warmup.map(|warmup| {
+        tokio::spawn(run_warmup_until_shutdown(
+            warmup,
+            receiver.clone(),
+            cloud_availability,
+        ))
+    });
     let monitor_task =
         tokio::spawn(async move { monitor.run_to_channel(receiver, snapshots).await });
     if io::stdin().is_terminal() {
@@ -2255,6 +2485,7 @@ async fn run_monitor_stream(
             Box::pin(std::future::pending())
         };
     tokio::pin!(stop_input);
+    let mut output_error = None;
     loop {
         tokio::select! {
             _ = &mut stop_input => {
@@ -2265,16 +2496,31 @@ async fn run_monitor_stream(
                 Some(snapshot) => {
                     if emit_output {
                         deliver_snapshot_alerts(alerts, &snapshot).await;
-                        print_snapshot(&snapshot, json_output)?;
+                        if let Err(error) = print_snapshot(&snapshot, json_output) {
+                            output_error = Some(error);
+                            break;
+                        }
                     }
                 }
                 None => break,
             }
         }
     }
-    monitor_task
+    let _ = shutdown.send(true);
+    let monitor_result = monitor_task
         .await
-        .map_err(|_| PecronError::Transport("monitor task failed".into()))??;
+        .map_err(|_| PecronError::Transport("monitor task failed".into()));
+    let warmup_result = if let Some(task) = warmup_task {
+        task.await
+            .map_err(|_| PecronError::Transport("reporting warm-up task failed".into()))
+    } else {
+        Ok(())
+    };
+    if let Some(error) = output_error {
+        return Err(error);
+    }
+    monitor_result??;
+    warmup_result?;
     Ok(())
 }
 
@@ -2284,8 +2530,17 @@ async fn run_monitor_tui_stream(
     alerts: AlertManager,
     refresh_interval: Duration,
     low_battery_threshold: u8,
+    warmup: Option<HighFrequencyWarmupSession>,
+    cloud_availability: Arc<crate::CloudAvailabilityCache>,
 ) -> Result<crate::tui::TuiExit> {
     let (shutdown, monitor_shutdown) = tokio::sync::watch::channel(false);
+    let warmup_task = warmup.map(|warmup| {
+        tokio::spawn(run_warmup_until_shutdown(
+            warmup,
+            monitor_shutdown.clone(),
+            cloud_availability,
+        ))
+    });
     let (monitor_sender, mut monitor_receiver) = tokio::sync::mpsc::channel(2);
     let (controls, control_receiver) = tokio::sync::mpsc::channel(4);
     let monitor_task = tokio::spawn(async move {
@@ -2324,9 +2579,16 @@ async fn run_monitor_tui_stream(
     let monitor_result = monitor_task
         .await
         .map_err(|_| PecronError::Transport("dashboard monitor task failed".into()));
+    let warmup_result = if let Some(task) = warmup_task {
+        task.await
+            .map_err(|_| PecronError::Transport("reporting warm-up task failed".into()))
+    } else {
+        Ok(())
+    };
     let exit = ui_result?;
     alert_result?;
     monitor_result??;
+    warmup_result?;
     Ok(exit)
 }
 
@@ -3218,5 +3480,155 @@ mod setup_workflow_tests {
             );
         }
         fs::remove_dir_all(config_dir).unwrap();
+    }
+}
+
+#[cfg(all(test, feature = "cloud-mqtt"))]
+mod high_frequency_warmup_tests {
+    use std::{sync::Arc, time::Duration};
+
+    use tokio::sync::mpsc;
+
+    use super::{high_frequency_warmup_allowed, run_warmup_until_shutdown};
+    use crate::{
+        Device, Result, TransportMode,
+        warmup::{
+            HighFrequencyReportingControl, HighFrequencyWarmupPolicy, HighFrequencyWarmupSession,
+            HighFrequencyWarmupTarget,
+        },
+    };
+
+    struct Control(mpsc::UnboundedSender<i64>);
+
+    #[async_trait::async_trait]
+    impl HighFrequencyReportingControl for Control {
+        async fn set_reporting(&self, _device: &Device, value: i64) -> Result<bool> {
+            let _ = self.0.send(value);
+            Ok(true)
+        }
+    }
+
+    fn control() -> (Arc<Control>, mpsc::UnboundedReceiver<i64>) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        (Arc::new(Control(sender)), receiver)
+    }
+
+    fn target() -> HighFrequencyWarmupTarget {
+        HighFrequencyWarmupTarget {
+            device: Device {
+                device_key: "synthetic".into(),
+                ..Device::default()
+            },
+            model: "E1500".into(),
+            online: Some(true),
+        }
+    }
+
+    #[test]
+    fn high_frequency_reporting_requires_auto_or_cloud_and_connected_mqtt() {
+        for mode in [TransportMode::Automatic, TransportMode::CloudOnly] {
+            assert!(high_frequency_warmup_allowed(mode, true));
+            assert!(!high_frequency_warmup_allowed(mode, false));
+        }
+        for mode in [
+            TransportMode::RestOnly,
+            TransportMode::LocalOnly,
+            TransportMode::WifiOnly,
+            TransportMode::BleOnly,
+            TransportMode::MqttOnly,
+        ] {
+            assert!(!high_frequency_warmup_allowed(mode, true));
+            assert!(!high_frequency_warmup_allowed(mode, false));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn high_frequency_reporting_restores_when_monitor_warmup_expires() {
+        let (control, mut calls) = control();
+        let session = HighFrequencyWarmupSession::start(
+            HighFrequencyWarmupPolicy {
+                enabled: true,
+                duration: Duration::from_secs(10),
+                stagger: Duration::ZERO,
+            },
+            [target()],
+            control,
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.recv().await, Some(3));
+
+        let (_shutdown, receiver) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(run_warmup_until_shutdown(
+            session,
+            receiver,
+            Arc::new(crate::CloudAvailabilityCache::default()),
+        ));
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        task.await.unwrap();
+        assert_eq!(calls.recv().await, Some(0));
+    }
+
+    #[tokio::test]
+    async fn high_frequency_reporting_restores_when_monitor_stops_early() {
+        let (control, mut calls) = control();
+        let session = HighFrequencyWarmupSession::start(
+            HighFrequencyWarmupPolicy {
+                enabled: true,
+                duration: Duration::from_secs(60),
+                stagger: Duration::ZERO,
+            },
+            [target()],
+            control,
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.recv().await, Some(3));
+
+        let (shutdown, receiver) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(run_warmup_until_shutdown(
+            session,
+            receiver,
+            Arc::new(crate::CloudAvailabilityCache::default()),
+        ));
+        let _ = shutdown.send(true);
+        task.await.unwrap();
+        assert_eq!(calls.recv().await, Some(0));
+    }
+
+    #[cfg(feature = "cloud-mqtt")]
+    #[tokio::test(start_paused = true)]
+    async fn high_frequency_reporting_restores_when_mqtt_disconnects() {
+        let mqtt = crate::MqttStatusCache::default();
+        let cloud_availability = mqtt.cloud_availability();
+        mqtt.record_event(&crate::CloudMqttEvent::Connected).await;
+        let (control, mut calls) = control();
+        let session = HighFrequencyWarmupSession::start(
+            HighFrequencyWarmupPolicy {
+                enabled: true,
+                duration: Duration::from_secs(60),
+                stagger: Duration::ZERO,
+            },
+            [target()],
+            control,
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.recv().await, Some(3));
+
+        let (_shutdown, receiver) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(run_warmup_until_shutdown(
+            session,
+            receiver,
+            cloud_availability,
+        ));
+        mqtt.record_event(&crate::CloudMqttEvent::Disconnected {
+            reason: "synthetic disconnect".into(),
+        })
+        .await;
+        tokio::time::advance(Duration::from_millis(100)).await;
+        task.await.unwrap();
+        assert_eq!(calls.recv().await, Some(0));
     }
 }

@@ -68,6 +68,14 @@ the process receives a stop signal. CLI parse/usage errors exit 2, operational
 errors exit 1, and successful commands exit 0. See [`docs/cli.md`](docs/cli.md)
 for transport selection, setup, confirmation, and scripting details.
 
+When MQTT connects, `auto` and `cloud` monitoring temporarily request faster
+reports through the writable cloud TSL property `high_frequency_reporting`.
+The default warm-up window is 60 seconds; the CLI restores the transient value
+to zero when one-shot collection ends, the window expires, or monitoring
+stops. Known no-op models and devices already known offline are skipped. Set
+`high_frequency_warmup_seconds: 0` in the config to disable this behavior
+(maximum 3600 seconds).
+
 The optional Ratatui dashboard is enabled with `--features tui`:
 
 ```sh
@@ -390,8 +398,9 @@ backend routing, TSL gates, read-back, bounds, cancellation, and restore cases.
 `AppConfig` loads the monitor's YAML-shaped account, region, device, polling,
 alert, rule, restore-output, and Home Assistant MQTT settings. `ConfigStore`
 validates before saving, writes through a same-directory temporary file, and
-creates or tightens files to owner-only (`0600`) permissions on Unix. YAML diagnostics are redacted and
-secret fields use `SecretString`, whose `Debug` output is always masked. The
+creates or tightens files to owner-only (`0600`) permissions on Unix. YAML
+diagnostics are redacted and secret fields use `SecretString`, whose `Debug`
+output is always masked. The
 YAML itself necessarily contains the credentials needed by an unattended
 monitor; keep it outside version control and protect backups.
 
@@ -403,7 +412,11 @@ IPv4 `/24` or a manually supplied `/24`–`/32` subnet to scan for TCP/6607
 candidates, then `discover_lan_devices` verifies candidates with the local
 authentication handshake. BLE setup can match Pecron advertisements by the
 device-key suffix.
-These setup probes do not request status or send controls. See
+Addresses found with the authenticated handshake are marked for runtime
+rediscovery; manually entered IPs remain pinned. Automatic addresses are
+rescanned after five consecutive TCP connection failures, no more than once per
+60 seconds, and a new address is persisted only after successful
+authentication. These setup probes do not request status or send controls. See
 `cargo test config::tests` and `cargo test cloud_api::tests::auth_key_read` for
 the filesystem, redaction, matching, and mock cloud coverage.
 

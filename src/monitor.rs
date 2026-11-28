@@ -157,6 +157,9 @@ pub struct DeviceStatus {
     pub model: String,
     /// Primary data source, if a source returned data.
     pub source: Option<TransportKind>,
+    /// Latest account/MQTT cloud state, independent of local telemetry.
+    #[serde(default)]
+    pub cloud_availability: Option<crate::transport::selection::CloudAvailabilitySnapshot>,
     /// Current data quality or offline state.
     pub quality: MonitorQuality,
     /// Age of the selected observation, in whole seconds.
@@ -256,6 +259,24 @@ impl MonitorSnapshot {
                 "Quality:       {}\n",
                 quality_label(device.quality)
             ));
+            if let Some(cloud) = &device.cloud_availability {
+                match cloud.online {
+                    Some(false) if device.telemetry.is_some() => {
+                        output.push_str("Cloud:         OFFLINE (local telemetry available)\n");
+                    }
+                    Some(false) => {
+                        output.push_str("Cloud:         OFFLINE — check device power and Wi-Fi\n");
+                    }
+                    Some(true) => output.push_str("Cloud:         ONLINE\n"),
+                    None => {}
+                }
+                if cloud.mqtt_connected == Some(false) {
+                    output.push_str("Cloud MQTT:    DISCONNECTED (reconnecting)\n");
+                }
+                if let Some(code) = cloud.system_error_code {
+                    output.push_str(&format!("Cloud notice:  Pecron system code {code}\n"));
+                }
+            }
             output.push_str("==================================================\n");
             output.push_str(&format!("Status:        {status_label} ({status_value})\n"));
             output.push_str(&format!("Battery:       {battery}%\n"));
@@ -728,6 +749,7 @@ fn to_device_status(monitored: MonitorDevice, result: CoordinatedStatus) -> Devi
         product_name: monitored.device.product_name,
         model: monitored.model,
         source,
+        cloud_availability: result.cloud_availability,
         quality,
         observed_age_seconds,
         telemetry,

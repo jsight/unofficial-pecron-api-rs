@@ -6,7 +6,7 @@
 //! [`TransportCoordinator`]. Reads are always explicit and this module never
 //! starts a background task.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, net::IpAddr, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,7 @@ use serde_json::Map;
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::{
-    CloudClient, CloudPollMode, CloudPollPolicy, Device, PecronError, Result,
+    CloudClient, CloudPollMode, CloudPollPolicy, Device, PecronError, Result, SecretString,
     cloud::fallback::{CloudRetryPolicy, MIN_CLOUD_POLL_INTERVAL, should_fetch_rest},
     telemetry::DeviceTelemetry,
 };
@@ -301,6 +301,271 @@ impl StatusSource for WifiTcpStatusSource {
     }
 }
 
+/// Resolve a device's current Wi-Fi TCP address through authenticated,
+/// read-only discovery. Implementations should bound scan scope and duration.
+#[async_trait]
+pub trait WifiAddressDiscovery: Send + Sync {
+    async fn discover_address(&self, device_key: &str) -> Result<Option<IpAddr>>;
+}
+
+/// Build a Wi-Fi status source for a verified address.
+pub trait WifiStatusSourceFactory: Send + Sync {
+    fn create(&self, address: IpAddr) -> Result<Arc<dyn StatusSource>>;
+    fn read_timeout(&self, fallback: Duration) -> Duration;
+}
+
+/// Optional persistence boundary for addresses verified by a local handshake.
+pub trait LanAddressPersister: Send + Sync {
+    fn persist_verified_address(&self, device_key: &str, address: IpAddr) -> Result<()>;
+}
+
+/// Production factory for the encrypted TCP/6607 status adapter.
+pub struct TcpWifiStatusSourceFactory {
+    auth_key_base64: SecretString,
+    model: String,
+}
+
+impl TcpWifiStatusSourceFactory {
+    pub fn new(auth_key_base64: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            auth_key_base64: SecretString::new(auth_key_base64),
+            model: model.into(),
+        }
+    }
+}
+
+impl WifiStatusSourceFactory for TcpWifiStatusSourceFactory {
+    fn create(&self, address: IpAddr) -> Result<Arc<dyn StatusSource>> {
+        Ok(Arc::new(WifiTcpStatusSource::for_model(
+            address.to_string(),
+            self.auth_key_base64.expose_secret(),
+            &self.model,
+        )?))
+    }
+
+    fn read_timeout(&self, fallback: Duration) -> Duration {
+        // Constructing a client computes its per-model status bound but does
+        // not open a socket or send anything to the device.
+        WifiTcpStatusSource::for_model(
+            "127.0.0.1",
+            self.auth_key_base64.expose_secret(),
+            &self.model,
+        )
+        .map(|source| source.read_timeout(fallback))
+        .unwrap_or(fallback)
+    }
+}
+
+const WIFI_REDISCOVERY_FAILURE_THRESHOLD: u16 = 5;
+const WIFI_REDISCOVERY_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// Bounds repeated Wi-Fi address scans during monitor runtime.
+#[derive(Debug, Clone, Copy)]
+pub struct WifiRecoveryPolicy {
+    /// Number of consecutive connection failures before rediscovery.
+    pub failure_threshold: u16,
+    /// Minimum delay between authenticated subnet scans.
+    pub scan_cooldown: Duration,
+}
+
+impl Default for WifiRecoveryPolicy {
+    fn default() -> Self {
+        Self {
+            failure_threshold: WIFI_REDISCOVERY_FAILURE_THRESHOLD,
+            scan_cooldown: WIFI_REDISCOVERY_COOLDOWN,
+        }
+    }
+}
+
+struct WifiRecoveryState {
+    current: Option<Arc<dyn StatusSource>>,
+    address: Option<IpAddr>,
+    consecutive_connect_failures: u16,
+    last_discovery: Option<Instant>,
+    startup_discovery_attempted: bool,
+}
+
+/// Wi-Fi status source with bounded startup discovery and recovery for
+/// unpinned addresses. It remains one Wi-Fi source to the coordinator, so
+/// BLE/MQTT/REST ordering and fallback behavior are unchanged.
+pub struct RecoveringWifiStatusSource {
+    device_key: String,
+    state: tokio::sync::Mutex<WifiRecoveryState>,
+    discovery: Option<Arc<dyn WifiAddressDiscovery>>,
+    factory: Arc<dyn WifiStatusSourceFactory>,
+    persister: Option<Arc<dyn LanAddressPersister>>,
+    rediscover_after_failure: bool,
+    recovery_policy: WifiRecoveryPolicy,
+}
+
+impl RecoveringWifiStatusSource {
+    /// Create a runtime source. A missing address is discovered on first use;
+    /// an existing address is pinned unless `auto_discover` is enabled.
+    pub fn new(
+        device_key: impl Into<String>,
+        initial_address: Option<IpAddr>,
+        auto_discover: bool,
+        discovery: Option<Arc<dyn WifiAddressDiscovery>>,
+        factory: Arc<dyn WifiStatusSourceFactory>,
+        persister: Option<Arc<dyn LanAddressPersister>>,
+    ) -> Result<Self> {
+        Self::with_policy(
+            device_key,
+            initial_address,
+            auto_discover,
+            discovery,
+            factory,
+            persister,
+            WifiRecoveryPolicy::default(),
+        )
+    }
+
+    /// Create a runtime source with caller-supplied failure and cooldown
+    /// bounds. Applications should keep scans bounded to a small LAN range.
+    pub fn with_policy(
+        device_key: impl Into<String>,
+        initial_address: Option<IpAddr>,
+        auto_discover: bool,
+        discovery: Option<Arc<dyn WifiAddressDiscovery>>,
+        factory: Arc<dyn WifiStatusSourceFactory>,
+        persister: Option<Arc<dyn LanAddressPersister>>,
+        recovery_policy: WifiRecoveryPolicy,
+    ) -> Result<Self> {
+        let device_key = device_key.into();
+        if device_key.trim().is_empty() {
+            return Err(PecronError::InvalidInput(
+                "Wi-Fi discovery requires a device key".into(),
+            ));
+        }
+        if recovery_policy.failure_threshold == 0
+            || recovery_policy.scan_cooldown > Duration::from_secs(86_400)
+        {
+            return Err(PecronError::InvalidInput(
+                "Wi-Fi recovery threshold must be nonzero and scan cooldown at most one day".into(),
+            ));
+        }
+        let current = initial_address
+            .map(|address| factory.create(address))
+            .transpose()?;
+        Ok(Self {
+            device_key,
+            state: tokio::sync::Mutex::new(WifiRecoveryState {
+                current,
+                address: initial_address,
+                consecutive_connect_failures: 0,
+                last_discovery: None,
+                startup_discovery_attempted: false,
+            }),
+            discovery,
+            factory,
+            persister,
+            rediscover_after_failure: auto_discover || initial_address.is_none(),
+            recovery_policy,
+        })
+    }
+
+    async fn discover_and_replace(&self, state: &mut WifiRecoveryState) -> Result<bool> {
+        let Some(discovery) = &self.discovery else {
+            return Ok(false);
+        };
+        state.last_discovery = Some(Instant::now());
+        let Some(address) = discovery.discover_address(&self.device_key).await? else {
+            return Ok(false);
+        };
+        let source = self.factory.create(address)?;
+        state.address = Some(address);
+        state.current = Some(source);
+        if let Some(persister) = &self.persister {
+            // A persistence failure must not discard a verified live source.
+            // The persister owns reporting and writes through ConfigStore::save.
+            let _ = persister.persist_verified_address(&self.device_key, address);
+        }
+        Ok(true)
+    }
+
+    async fn prepare_current(&self, state: &mut WifiRecoveryState) -> Result<()> {
+        let should_scan_at_start = !state.startup_discovery_attempted
+            && self.rediscover_after_failure
+            && self.discovery.is_some();
+        state.startup_discovery_attempted = true;
+        if should_scan_at_start {
+            let had_current = state.current.is_some();
+            let discovered = self.discover_and_replace(state).await.unwrap_or(false);
+            if !discovered && !had_current {
+                return Err(PecronError::Transport(
+                    "authenticated Wi-Fi discovery found no matching Pecron device".into(),
+                ));
+            }
+        }
+        if state.current.is_none() && !self.discover_and_replace(state).await.unwrap_or(false) {
+            return Err(PecronError::Transport(
+                "no Wi-Fi address is configured and authenticated discovery found no device".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn recover_after_connect_failure(&self, state: &mut WifiRecoveryState) -> Result<bool> {
+        state.consecutive_connect_failures = state.consecutive_connect_failures.saturating_add(1);
+        if !self.rediscover_after_failure
+            || state.consecutive_connect_failures < self.recovery_policy.failure_threshold
+            || state.last_discovery.is_some_and(|last| {
+                Instant::now().saturating_duration_since(last) < self.recovery_policy.scan_cooldown
+            })
+        {
+            return Ok(false);
+        }
+        self.discover_and_replace(state).await
+    }
+}
+
+#[async_trait]
+impl StatusSource for RecoveringWifiStatusSource {
+    fn kind(&self) -> TransportKind {
+        TransportKind::Wifi
+    }
+
+    fn read_timeout(&self, fallback: Duration) -> Duration {
+        self.factory.read_timeout(fallback)
+    }
+
+    async fn ensure_connected(&self, device_key: &str) -> Result<()> {
+        if !device_key.eq_ignore_ascii_case(&self.device_key) {
+            return Err(PecronError::InvalidInput(
+                "Wi-Fi source was queried for a different device".into(),
+            ));
+        }
+        let mut state = self.state.lock().await;
+        self.prepare_current(&mut state).await?;
+        let current = state.current.as_ref().expect("prepared Wi-Fi source");
+        match current.ensure_connected(device_key).await {
+            Ok(()) => {
+                state.consecutive_connect_failures = 0;
+                Ok(())
+            }
+            Err(error) => {
+                if self.recover_after_connect_failure(&mut state).await? {
+                    let replacement = state.current.as_ref().expect("discovered Wi-Fi source");
+                    if replacement.ensure_connected(device_key).await.is_ok() {
+                        state.consecutive_connect_failures = 0;
+                        return Ok(());
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn read_status(&self, device_key: &str) -> Result<Option<SourceObservation>> {
+        let state = self.state.lock().await;
+        let current = state
+            .current
+            .as_ref()
+            .ok_or_else(|| PecronError::Transport("Wi-Fi source has no verified address".into()))?;
+        current.read_status(device_key).await
+    }
+}
+
 /// Reconnecting adapter for the existing optional BLE client.
 #[cfg(feature = "ble")]
 pub struct BleStatusSource {
@@ -392,12 +657,128 @@ impl StatusSource for CloudRestStatusSource {
 }
 
 /// Thread-safe latest-value cache populated by the cloud MQTT event stream.
-#[derive(Default)]
 pub struct MqttStatusCache {
     devices: tokio::sync::RwLock<HashMap<String, SourceObservation>>,
+    cloud_availability: Arc<CloudAvailabilityCache>,
+}
+
+impl Default for MqttStatusCache {
+    fn default() -> Self {
+        Self {
+            devices: tokio::sync::RwLock::new(HashMap::new()),
+            cloud_availability: Arc::new(CloudAvailabilityCache::default()),
+        }
+    }
+}
+
+/// Sanitized cloud reachability state reported separately from device data.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CloudAvailabilitySnapshot {
+    /// Most recent account, REST-status, or MQTT device-online value.
+    pub online: Option<bool>,
+    /// Whether the shared Pecron MQTT session is connected.
+    pub mqtt_connected: Option<bool>,
+    /// Latest cloud system error code, without vendor-supplied message text.
+    pub system_error_code: Option<i64>,
+}
+
+/// Shared, redacted cloud state populated from the account API and MQTT.
+#[derive(Default)]
+pub struct CloudAvailabilityCache {
+    devices: tokio::sync::RwLock<HashMap<String, CloudAvailabilitySnapshot>>,
+    mqtt_connected: tokio::sync::RwLock<Option<bool>>,
+}
+
+impl CloudAvailabilityCache {
+    /// Return the latest shared MQTT connection state, if the session has
+    /// emitted a connection event.
+    pub async fn mqtt_connected(&self) -> Option<bool> {
+        *self.mqtt_connected.read().await
+    }
+
+    /// Seed cloud availability from the account's bound-device record.
+    pub async fn record_account_status(&self, device_key: &str, online: bool) {
+        self.record_online(device_key, online).await;
+    }
+
+    /// Record the typed `getDeviceOnlineStatus` result when the endpoint
+    /// returns a recognized value.
+    pub async fn record_rest_status(&self, device_key: &str, online: Option<bool>) {
+        if let Some(online) = online {
+            self.record_online(device_key, online).await;
+        }
+    }
+
+    async fn record_online(&self, device_key: &str, online: bool) {
+        let mut devices = self.devices.write().await;
+        let state = devices.entry(device_key.to_ascii_lowercase()).or_default();
+        state.online = Some(online);
+        if online {
+            state.system_error_code = None;
+        }
+    }
+
+    /// Return a snapshot for one device, including the current shared MQTT
+    /// connection state when that session has reported it.
+    pub async fn snapshot(&self, device_key: &str) -> Option<CloudAvailabilitySnapshot> {
+        let mut snapshot = self
+            .devices
+            .read()
+            .await
+            .get(&device_key.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or_default();
+        snapshot.mqtt_connected = *self.mqtt_connected.read().await;
+        (snapshot.online.is_some()
+            || snapshot.mqtt_connected.is_some()
+            || snapshot.system_error_code.is_some())
+        .then_some(snapshot)
+    }
+
+    #[cfg(feature = "cloud-mqtt")]
+    async fn record_mqtt_event(&self, event: &crate::cloud::mqtt::CloudMqttEvent) {
+        use crate::cloud::mqtt::CloudMqttEvent;
+        match event {
+            CloudMqttEvent::Connected => *self.mqtt_connected.write().await = Some(true),
+            CloudMqttEvent::Disconnected { .. } => *self.mqtt_connected.write().await = Some(false),
+            CloudMqttEvent::Online { device_key, online } => {
+                self.record_online(device_key, *online).await
+            }
+            CloudMqttEvent::System {
+                device_key,
+                code,
+                message,
+                message_type,
+            } => {
+                let mut devices = self.devices.write().await;
+                let state = devices.entry(device_key.to_ascii_lowercase()).or_default();
+                state.system_error_code = *code;
+                let offline = *code == Some(4021)
+                    || (message_type
+                        .as_deref()
+                        .is_some_and(|kind| kind.eq_ignore_ascii_case("BUSI-ERROR"))
+                        && message
+                            .as_deref()
+                            .is_some_and(|text| text.eq_ignore_ascii_case("device offline")));
+                if offline {
+                    state.online = Some(false);
+                }
+            }
+            CloudMqttEvent::Telemetry { .. }
+            | CloudMqttEvent::Acknowledgement { .. }
+            | CloudMqttEvent::MalformedMessage { .. } => {}
+        }
+    }
 }
 
 impl MqttStatusCache {
+    /// Availability cache shared by monitor status, CLI output, TUI, and
+    /// diagnostics.
+    pub fn cloud_availability(&self) -> Arc<CloudAvailabilityCache> {
+        self.cloud_availability.clone()
+    }
+
     /// Store a device's accumulated MQTT property map at its receive time.
     pub async fn record(
         &self,
@@ -413,6 +794,7 @@ impl MqttStatusCache {
     /// Store an accumulated telemetry event from the public MQTT session.
     #[cfg(feature = "cloud-mqtt")]
     pub async fn record_event(&self, event: &crate::cloud::mqtt::CloudMqttEvent) -> bool {
+        self.cloud_availability.record_mqtt_event(event).await;
         if let crate::cloud::mqtt::CloudMqttEvent::Telemetry {
             device_key,
             accumulated,
@@ -480,6 +862,8 @@ pub struct CoordinatedStatus {
     pub observed_at: Option<Instant>,
     /// Outcomes for the sources considered in this poll.
     pub outcomes: Vec<SourceOutcome>,
+    /// Cloud account and MQTT availability independent of telemetry source.
+    pub cloud_availability: Option<CloudAvailabilitySnapshot>,
 }
 
 #[derive(Debug, Clone)]
@@ -495,6 +879,7 @@ pub struct TransportCoordinator {
     policy: TransportPolicy,
     model: String,
     sources: Vec<Arc<dyn StatusSource>>,
+    cloud_availability: Option<Arc<CloudAvailabilityCache>>,
     poll_lock: tokio::sync::Mutex<()>,
     last_good: tokio::sync::Mutex<HashMap<String, CachedStatus>>,
     last_rest_poll: tokio::sync::Mutex<HashMap<String, Instant>>,
@@ -540,10 +925,24 @@ impl TransportCoordinator {
             policy,
             model: model.into(),
             sources,
+            cloud_availability: None,
             poll_lock: tokio::sync::Mutex::new(()),
             last_good: tokio::sync::Mutex::new(HashMap::new()),
             last_rest_poll: tokio::sync::Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Attach account and MQTT availability state for operator-facing status.
+    pub fn with_cloud_availability(mut self, cache: Arc<CloudAvailabilityCache>) -> Self {
+        self.cloud_availability = Some(cache);
+        self
+    }
+
+    async fn cloud_availability(&self, device_key: &str) -> Option<CloudAvailabilitySnapshot> {
+        match &self.cloud_availability {
+            Some(cache) => cache.snapshot(device_key).await,
+            None => None,
+        }
     }
 
     /// Query enabled sources for one device and return merged, freshness-aware
@@ -663,6 +1062,7 @@ impl TransportCoordinator {
                     quality: Some(TelemetryQuality::Telemetry),
                     observed_at: Some(observed_at),
                     outcomes,
+                    cloud_availability: self.cloud_availability(device_key).await,
                 };
             }
         }
@@ -681,6 +1081,7 @@ impl TransportCoordinator {
                     }),
                     observed_at: Some(cached.observed_at),
                     outcomes,
+                    cloud_availability: self.cloud_availability(device_key).await,
                 };
             }
             return CoordinatedStatus {
@@ -689,6 +1090,7 @@ impl TransportCoordinator {
                 quality: Some(TelemetryQuality::Partial),
                 observed_at: None,
                 outcomes,
+                cloud_availability: self.cloud_availability(device_key).await,
             };
         }
 
@@ -705,6 +1107,7 @@ impl TransportCoordinator {
                 }),
                 observed_at: Some(cached.observed_at),
                 outcomes,
+                cloud_availability: self.cloud_availability(device_key).await,
             };
         }
 
@@ -714,6 +1117,7 @@ impl TransportCoordinator {
             quality: None,
             observed_at: None,
             outcomes,
+            cloud_availability: self.cloud_availability(device_key).await,
         }
     }
 

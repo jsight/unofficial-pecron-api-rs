@@ -1422,28 +1422,33 @@ cloud requests, setup, local transports, coordinator, and CLI/TUI wiring.
   status or issue controls. Host subnet detection uses a UDP route lookup and
   sends no datagram to the route-selection address.
 
-### Runtime parity gaps found
+### Runtime parity gaps implemented
 
-- Rust runtime sources are created only from configured `lan_ip` and BLE
-  enable/address fields. Upstream `MonitorPollingMixin._setup_local_transports`
-  scans devices that have auth keys but no LAN IP; `_rediscover_device` can
-  replace an unpinned address after repeated local connection failures. Setup
-  now discovers the initial address; runtime startup and recovery after
-  DHCP/address changes still need a stateful, injectable rediscovery source.
-- Rust exposes and tests `CloudClient::is_device_online`, and MQTT parses
-  online/offline events, but the operator monitor does not yet reproduce
-  upstream offline-specific diagnostics and recovery context. Add explicit
-  offline checks while continuing local Wi-Fi/BLE reads, and keep source and
-  quality output consistent with successful local data.
-- Upstream temporarily enables `high_frequency_reporting` for
-  model-supported devices during initial telemetry/MQTT cache warm-up, then
-  disables it without read-back because it is transient. The control router
-  sends this non-boolean property through cloud REST (as in the supplied run),
-  while its generic policy may attempt an explicitly connected local path for
-  other types. Rust has the TSL code and generic transient-write support but no
-  model-aware warm-up lifecycle. Parity must avoid writes in local-only/offline
-  mode, skip known no-op models, and clean up on timeout, cancellation, and
-  early errors.
+- Runtime Wi-Fi now discovers missing LAN addresses through the existing
+  bounded TCP/6607 scanner and authenticated handshake, and recovers
+  auto-discovered addresses after repeated failures. Explicit pinned addresses
+  are preserved. A verified replacement is saved through `ConfigStore`; scans
+  are throttled, cancellable, and fall through to other configured transports
+  if they fail. The contract mirrors
+  `monitor_polling.py::_setup_local_transports` and `_rediscover_device`.
+- Cloud availability is rendered independently from telemetry source and
+  quality. Account-list status, typed online-status REST, and MQTT online,
+  offline, disconnect, and reconnect events update the availability view.
+  Local Wi-Fi/BLE readings remain visible with their real source and quality
+  when cloud services report the device offline. CLI, TUI, and diagnostics
+  provide actionable, sanitized offline context, following
+  `monitor_cloud.py`, `monitor.py`, and `monitor_polling.py::_request_status`.
+- Reporting warm-up is an explicit, bounded cloud REST lifecycle. Eligible
+  models receive `high_frequency_reporting=3` only when cloud MQTT is
+  connected; cleanup sends `0` without read-back. Known no-op models, known
+  offline devices, local/REST/MQTT-only modes, and zero-duration configuration
+  receive no warm-up write. Deadline, monitor shutdown, cancellation, and MQTT
+  disconnect trigger cleanup; cleanup failures are summarized without exposing
+  vendor response details. The configured duration defaults to 60 seconds, is
+  capped at one hour, and can be disabled with `0`. This follows
+  `monitor_polling.py::_high_freq_effective`, `_enable_high_freq_reporting`,
+  `_disable_high_freq_reporting`, `monitor_controls.py::send_control`, and
+  `constants.py::MODEL_BEHAVIOR`.
 
 ### Upstream tests and Rust validation
 
@@ -1467,14 +1472,20 @@ cloud requests, setup, local transports, coordinator, and CLI/TUI wiring.
   exact status output. `monitor_polling.py::_high_freq_effective`,
   `_enable_high_freq_reporting`, and `_disable_high_freq_reporting` contain
   the model and transient-write behavior.
-- Validation on this host: auth-key and setup-focused test groups passed; the
-  all-feature suite passed (224 library tests, 3 add-on binary tests, 60
-  integration tests, and 4 doctests); `cargo check --all-features`, the
-  CLI-only/no-BLE test build, strict all-target Clippy, rustfmt, diff
-  whitespace checks, and `cargo doc --all-features --no-deps` passed. The first
-  sandboxed mock-server run was blocked because loopback binds are denied; the
-  focused tests and full suite passed with loopback permission. No Pecron
-  account, broker, LAN device, or BLE adapter was used.
+- Validation on this host: `cargo test --all-features` passed (249 library
+  tests, 3 add-on binary tests, 61 integration tests, and 4 doctests). The
+  warm-up lifecycle gate passed 12 focused tests and the cloud/Wi-Fi/BLE
+  lifecycle gate passed its deterministic integration test. The runtime
+  recovery gate passed six tests; offline-state and source-quality tests passed
+  with their linked gate. `cargo check --all-features`,
+  `cargo check --no-default-features`, `cargo check --no-default-features
+  --features cli`, strict all-target Clippy (including the CLI-only feature
+  matrix), rustfmt, `git diff --check`, and
+  `cargo doc --all-features --no-deps` passed. Mock HTTP/TCP/GATT/MQTT peers
+  and synthetic devices are used; no Pecron account, broker, LAN device, or BLE
+  adapter was used. Live-device checks remain opt-in. Loopback-bound mock
+  server tests were run with the required local permission after the sandbox
+  initially denied the bind.
 
 The initial implementation and remaining runtime parity items are tracked in
 follow-up GUR epic `gur-b4398efb`. Its graph was re-read after creating the
@@ -1485,17 +1496,20 @@ exists:
 | --- | --- | --- |
 | `.2` auth-key 404 fallback and cached-key preservation | old `.3`, `.12` | Closed; `gate-390611f9`, `gate-754a7fd1` passed |
 | `.1` CLI/TUI Wi-Fi and BLE setup discovery | `.2`, old `.6`, `.7`, `.12`, `.25` | Closed; `gate-3f128ee2`, `gate-e43124ac` passed |
-| `.5` runtime Wi-Fi discovery/recovery | `.1`, old `.11`, `.14` | Open; `gate-7a15c4e5` pending |
-| `.4` cloud-offline diagnostics with local telemetry | old `.8`, `.14`, `.15` | Open; `gate-6783fe2c` pending |
-| `.3` transient cloud reporting warm-up | `.4`, old `.8`, `.14`, `.16` | Open; `gate-8a0a9ba9` pending |
-| `.6` end-to-end cloud/Wi-Fi/BLE lifecycle contract | `.1`, `.3`, `.4`, `.5` | Open; `gate-a67781fb` pending |
-| Epic closeout | every subtask and gate | Open; `gate-ee09213c` pending |
+| `.5` runtime Wi-Fi discovery/recovery | `.1`, old `.11`, `.14` | Closed; `gate-7a15c4e5` passed |
+| `.4` cloud-offline diagnostics with local telemetry | old `.8`, `.14`, `.15` | Closed; `gate-6783fe2c` passed |
+| `.3` transient cloud reporting warm-up | `.4`, old `.8`, `.14`, `.16` | Closed; `gate-8a0a9ba9` passed |
+| `.6` end-to-end cloud/Wi-Fi/BLE lifecycle contract | `.1`, `.3`, `.4`, `.5` | Closed; `gate-a67781fb` passed |
+| Epic closeout | every subtask and gate | Closed; `gate-ee09213c` passed |
 
-The new dependency audit found no cycles: `.2 → .1 → .5 → .6`, and
-`.4 → .3 → .6`, with `.1` and `.4` also directly blocking `.6`. The closed
-original transport, monitor, diagnostics, CLI, and TUI tasks are prerequisites
-where they provide the underlying implementation contract. The earlier parity
-epic was already closed before this live-flow audit uncovered the gaps.
+The final dependency audit found no cycles or incorrectly directed edges:
+`.2 → .1 → .5 → .6` and `.4 → .3 → .6`, with `.1` and `.4` also directly
+blocking `.6`. The closed original transport, monitor, diagnostics, CLI, and
+TUI tasks remain prerequisites where they provide the underlying implementation
+contract. All six follow-up children and their linked gates are closed/passed;
+the epic acceptance gate passed after the all-feature suite and the epic is
+closed. The earlier parity epic was already closed before this live-flow audit
+uncovered the follow-up gaps.
 
 ## Sources
 

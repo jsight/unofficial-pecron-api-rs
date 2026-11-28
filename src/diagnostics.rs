@@ -490,6 +490,27 @@ impl DiagnosticReport {
                     }
                     crate::MonitorQuality::Telemetry => {}
                 }
+                if status
+                    .cloud_availability
+                    .as_ref()
+                    .is_some_and(|cloud| cloud.online == Some(false))
+                {
+                    recommendations.push(if status.telemetry.is_some() {
+                        "Pecron cloud reports this device offline; local telemetry is still available, so check the station's cloud Wi-Fi connection".into()
+                    } else {
+                        "Pecron cloud reports this device offline; check station power and its Wi-Fi connection".into()
+                    });
+                }
+                if status
+                    .cloud_availability
+                    .as_ref()
+                    .is_some_and(|cloud| cloud.mqtt_connected == Some(false))
+                {
+                    recommendations.push(
+                        "Pecron MQTT is disconnected; check cloud connectivity and allow reconnection"
+                            .into(),
+                    );
+                }
             } else {
                 recommendations
                     .push("Run one read-only monitor poll to check transport reachability".into());
@@ -514,7 +535,14 @@ impl DiagnosticReport {
                 product_catalog,
                 product_tsl,
                 catalog_model,
-                online: account_match.map(|(device, _)| device.online),
+                online: status
+                    .and_then(|status| {
+                        status
+                            .cloud_availability
+                            .as_ref()
+                            .and_then(|cloud| cloud.online)
+                    })
+                    .or_else(|| account_match.map(|(device, _)| device.online)),
                 control_catalog,
                 selected_transport: status.and_then(|status| status.source),
                 observed_age_seconds: status.and_then(|status| status.observed_age_seconds),

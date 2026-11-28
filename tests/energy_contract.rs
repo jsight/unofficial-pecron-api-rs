@@ -55,6 +55,7 @@ fn status(device: &Device, telemetry: &Value, quality: MonitorQuality) -> Device
         product_name: device.product_name.clone(),
         model: device.product_name.clone(),
         source: None,
+        cloud_availability: None,
         quality,
         observed_age_seconds: Some(0),
         telemetry: unofficial_pecron_api_rs::DeviceTelemetry::from_json(telemetry),

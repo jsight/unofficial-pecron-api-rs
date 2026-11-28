@@ -1,4 +1,12 @@
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    net::{IpAddr, Ipv4Addr},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use serde_json::{Map, json};
@@ -23,6 +31,25 @@ struct FakeSource {
 
 struct FailedConnectionSource;
 
+struct RuntimeWifiSource {
+    address: IpAddr,
+    fail_connect: bool,
+}
+
+struct RuntimeWifiFactory {
+    failing_address: IpAddr,
+    created: Arc<std::sync::Mutex<Vec<IpAddr>>>,
+}
+
+struct QueuedDiscovery {
+    addresses: Mutex<VecDeque<Option<IpAddr>>>,
+    calls: Arc<std::sync::Mutex<usize>>,
+}
+
+struct SlowDiscovery {
+    dropped: Arc<AtomicBool>,
+}
+
 #[async_trait]
 impl StatusSource for FailedConnectionSource {
     fn kind(&self) -> TransportKind {
@@ -38,6 +65,279 @@ impl StatusSource for FailedConnectionSource {
     async fn read_status(&self, _device_key: &str) -> Result<Option<SourceObservation>> {
         panic!("a failed connection must not be followed by a read")
     }
+}
+
+#[async_trait]
+impl StatusSource for RuntimeWifiSource {
+    fn kind(&self) -> TransportKind {
+        TransportKind::Wifi
+    }
+
+    async fn ensure_connected(&self, _device_key: &str) -> Result<()> {
+        if self.fail_connect {
+            Err(crate::PecronError::Transport(
+                "synthetic Wi-Fi failure".into(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn read_status(&self, _device_key: &str) -> Result<Option<SourceObservation>> {
+        let voltage = match self.address {
+            IpAddr::V4(address) => f64::from(address.octets()[3]),
+            IpAddr::V6(_) => 0.0,
+        };
+        Ok(Some(SourceObservation::now(telemetry(voltage, 75))))
+    }
+}
+
+impl WifiStatusSourceFactory for RuntimeWifiFactory {
+    fn create(&self, address: IpAddr) -> Result<Arc<dyn StatusSource>> {
+        self.created.lock().unwrap().push(address);
+        Ok(Arc::new(RuntimeWifiSource {
+            address,
+            fail_connect: address == self.failing_address,
+        }))
+    }
+
+    fn read_timeout(&self, fallback: Duration) -> Duration {
+        fallback
+    }
+}
+
+#[async_trait]
+impl WifiAddressDiscovery for QueuedDiscovery {
+    async fn discover_address(&self, _device_key: &str) -> Result<Option<IpAddr>> {
+        *self.calls.lock().unwrap() += 1;
+        Ok(self.addresses.lock().await.pop_front().flatten())
+    }
+}
+
+#[async_trait]
+impl WifiAddressDiscovery for SlowDiscovery {
+    async fn discover_address(&self, _device_key: &str) -> Result<Option<IpAddr>> {
+        struct MarkDropped(Arc<AtomicBool>);
+        impl Drop for MarkDropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let _drop_flag = MarkDropped(self.dropped.clone());
+        sleep(Duration::from_secs(1)).await;
+        Ok(None)
+    }
+}
+
+#[derive(Default)]
+struct AddressCapture(std::sync::Mutex<Vec<(String, IpAddr)>>);
+
+impl LanAddressPersister for AddressCapture {
+    fn persist_verified_address(&self, device_key: &str, address: IpAddr) -> Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((device_key.to_owned(), address));
+        Ok(())
+    }
+}
+
+fn address(last_octet: u8) -> IpAddr {
+    IpAddr::V4(Ipv4Addr::new(192, 168, 1, last_octet))
+}
+
+fn runtime_wifi_factory(
+    failing_address: IpAddr,
+) -> (Arc<RuntimeWifiFactory>, Arc<std::sync::Mutex<Vec<IpAddr>>>) {
+    let created = Arc::new(std::sync::Mutex::new(Vec::new()));
+    (
+        Arc::new(RuntimeWifiFactory {
+            failing_address,
+            created: created.clone(),
+        }),
+        created,
+    )
+}
+
+fn queued_discovery(
+    addresses: impl IntoIterator<Item = Option<IpAddr>>,
+) -> (Arc<QueuedDiscovery>, Arc<std::sync::Mutex<usize>>) {
+    let calls = Arc::new(std::sync::Mutex::new(0));
+    (
+        Arc::new(QueuedDiscovery {
+            addresses: Mutex::new(addresses.into_iter().collect()),
+            calls: calls.clone(),
+        }),
+        calls,
+    )
+}
+
+#[tokio::test]
+async fn runtime_local_discovery_finds_missing_address_and_persists_verified_match() {
+    let discovered_address = address(42);
+    let (discovery, calls) = queued_discovery([Some(discovered_address)]);
+    let (factory, created) = runtime_wifi_factory(address(0));
+    let persister = Arc::new(AddressCapture::default());
+    let source = RecoveringWifiStatusSource::new(
+        "device-1",
+        None,
+        false,
+        Some(discovery),
+        factory,
+        Some(persister.clone()),
+    )
+    .unwrap();
+
+    source.ensure_connected("device-1").await.unwrap();
+    let observation = source.read_status("device-1").await.unwrap().unwrap();
+    assert_eq!(
+        DeviceTelemetry::from_kv(&observation.values).voltage,
+        Some(42.0)
+    );
+    assert_eq!(*calls.lock().unwrap(), 1);
+    assert_eq!(*created.lock().unwrap(), [discovered_address]);
+    assert_eq!(
+        *persister.0.lock().unwrap(),
+        [("device-1".to_owned(), discovered_address)]
+    );
+}
+
+#[tokio::test]
+async fn runtime_local_discovery_replaces_auto_discovered_address_after_threshold() {
+    let old_address = address(41);
+    let new_address = address(42);
+    let (discovery, calls) = queued_discovery([Some(old_address), Some(new_address)]);
+    let (factory, created) = runtime_wifi_factory(old_address);
+    let source = RecoveringWifiStatusSource::with_policy(
+        "device-1",
+        Some(old_address),
+        true,
+        Some(discovery),
+        factory,
+        None,
+        WifiRecoveryPolicy {
+            failure_threshold: 2,
+            scan_cooldown: Duration::ZERO,
+        },
+    )
+    .unwrap();
+
+    assert!(source.ensure_connected("device-1").await.is_err());
+    source.ensure_connected("device-1").await.unwrap();
+    let observation = source.read_status("device-1").await.unwrap().unwrap();
+    assert_eq!(
+        DeviceTelemetry::from_kv(&observation.values).voltage,
+        Some(42.0)
+    );
+    assert_eq!(*calls.lock().unwrap(), 2);
+    assert_eq!(
+        *created.lock().unwrap(),
+        [old_address, old_address, new_address]
+    );
+}
+
+#[tokio::test]
+async fn runtime_local_discovery_never_replaces_pinned_address() {
+    let pinned_address = address(41);
+    let (discovery, calls) = queued_discovery([Some(address(42))]);
+    let (factory, created) = runtime_wifi_factory(pinned_address);
+    let source = RecoveringWifiStatusSource::with_policy(
+        "device-1",
+        Some(pinned_address),
+        false,
+        Some(discovery),
+        factory,
+        None,
+        WifiRecoveryPolicy {
+            failure_threshold: 1,
+            scan_cooldown: Duration::ZERO,
+        },
+    )
+    .unwrap();
+
+    for _ in 0..6 {
+        assert!(source.ensure_connected("device-1").await.is_err());
+    }
+    assert_eq!(*calls.lock().unwrap(), 0);
+    assert_eq!(*created.lock().unwrap(), [pinned_address]);
+}
+
+#[tokio::test]
+async fn runtime_local_discovery_respects_scan_cooldown() {
+    let old_address = address(41);
+    let (discovery, calls) = queued_discovery([Some(old_address), Some(address(42))]);
+    let (factory, _) = runtime_wifi_factory(old_address);
+    let source = RecoveringWifiStatusSource::with_policy(
+        "device-1",
+        Some(old_address),
+        true,
+        Some(discovery),
+        factory,
+        None,
+        WifiRecoveryPolicy {
+            failure_threshold: 1,
+            scan_cooldown: Duration::from_secs(60),
+        },
+    )
+    .unwrap();
+
+    assert!(source.ensure_connected("device-1").await.is_err());
+    assert!(source.ensure_connected("device-1").await.is_err());
+    assert_eq!(*calls.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn runtime_local_discovery_failure_falls_through_to_mqtt() {
+    let (discovery, _) = queued_discovery([None]);
+    let (factory, _) = runtime_wifi_factory(address(41));
+    let wifi = Arc::new(
+        RecoveringWifiStatusSource::new("device-1", None, false, Some(discovery), factory, None)
+            .unwrap(),
+    );
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let coordinator = TransportCoordinator::new(
+        policy(TransportMode::Automatic, Duration::from_secs(70)),
+        "E1500",
+        vec![
+            wifi,
+            source(
+                TransportKind::CloudMqtt,
+                [Some(telemetry(51.0, 75))],
+                &calls,
+            ),
+        ],
+    )
+    .unwrap();
+
+    let status = coordinator.poll("device-1").await;
+    assert_eq!(status.primary_source, Some(TransportKind::CloudMqtt));
+    assert!(status.outcomes[0].failed);
+    assert!(!status.outcomes[1].failed);
+}
+
+#[tokio::test]
+async fn runtime_local_discovery_is_cancelled_with_the_poll() {
+    let dropped = Arc::new(AtomicBool::new(false));
+    let (factory, _) = runtime_wifi_factory(address(0));
+    let source = RecoveringWifiStatusSource::new(
+        "device-1",
+        None,
+        false,
+        Some(Arc::new(SlowDiscovery {
+            dropped: dropped.clone(),
+        })),
+        factory,
+        None,
+    )
+    .unwrap();
+
+    let result = tokio::time::timeout(
+        Duration::from_millis(10),
+        source.ensure_connected("device-1"),
+    )
+    .await;
+    assert!(result.is_err());
+    assert!(dropped.load(Ordering::SeqCst));
 }
 
 impl FakeSource {
@@ -583,4 +883,67 @@ async fn mqtt_status_cache_ingests_accumulated_event_state() {
             })
             .await
     );
+    assert_eq!(
+        cache
+            .cloud_availability()
+            .snapshot("DEVICE-1")
+            .await
+            .unwrap()
+            .online,
+        Some(true)
+    );
+}
+
+#[cfg(feature = "cloud-mqtt")]
+#[tokio::test]
+async fn mqtt_status_cache_tracks_offline_system_errors_without_raw_messages() {
+    let cache = MqttStatusCache::default();
+    cache
+        .record_event(&crate::cloud::mqtt::CloudMqttEvent::Disconnected {
+            reason: "synthetic disconnected reason containing secret".into(),
+        })
+        .await;
+    cache
+        .record_event(&crate::cloud::mqtt::CloudMqttEvent::System {
+            device_key: "device-1".into(),
+            code: Some(4021),
+            message: Some("device offline".into()),
+            message_type: Some("BUSI-ERROR".into()),
+        })
+        .await;
+    let snapshot = cache
+        .cloud_availability()
+        .snapshot("device-1")
+        .await
+        .unwrap();
+    assert_eq!(snapshot.online, Some(false));
+    assert_eq!(snapshot.mqtt_connected, Some(false));
+    assert_eq!(snapshot.system_error_code, Some(4021));
+    let serialized = serde_json::to_string(&snapshot).unwrap();
+    assert!(!serialized.contains("device offline"));
+    assert!(!serialized.contains("synthetic disconnected reason"));
+}
+
+#[tokio::test]
+async fn offline_cloud_state_does_not_override_local_source_or_quality() {
+    let cache = Arc::new(CloudAvailabilityCache::default());
+    cache.record_account_status("device-1", false).await;
+    cache.record_rest_status("device-1", Some(false)).await;
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let coordinator = TransportCoordinator::new(
+        policy(TransportMode::Automatic, Duration::from_secs(70)),
+        "E1500",
+        vec![source(
+            TransportKind::Wifi,
+            [Some(telemetry(52.0, 75))],
+            &calls,
+        )],
+    )
+    .unwrap()
+    .with_cloud_availability(cache);
+
+    let result = coordinator.poll("device-1").await;
+    assert_eq!(result.primary_source, Some(TransportKind::Wifi));
+    assert_eq!(result.quality, Some(TelemetryQuality::Telemetry));
+    assert_eq!(result.cloud_availability.unwrap().online, Some(false));
 }

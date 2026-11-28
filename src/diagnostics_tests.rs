@@ -158,6 +158,7 @@ fn status_with_sensitive_raw() -> DeviceStatus {
         product_name: "E1500 LFP".into(),
         model: "E1500".into(),
         source: Some(TransportKind::Wifi),
+        cloud_availability: None,
         quality: MonitorQuality::Telemetry,
         observed_age_seconds: Some(2),
         telemetry: Some(DeviceTelemetry {
@@ -193,6 +194,33 @@ fn status_with_sensitive_raw() -> DeviceStatus {
         estimated_full_minutes: None,
         charging_packs: vec![],
     }
+}
+
+#[tokio::test]
+async fn offline_status_diagnostics_preserve_local_data_and_cloud_guidance() {
+    let mut status = status_with_sensitive_raw();
+    status.cloud_availability = Some(crate::CloudAvailabilitySnapshot {
+        online: Some(false),
+        mqtt_connected: Some(false),
+        system_error_code: Some(4021),
+    });
+    let report = DiagnosticReport::collect(&configured_app(), None, &[status]).await;
+    let device = &report.devices[0];
+
+    assert_eq!(device.online, Some(false));
+    assert_eq!(device.selected_transport, Some(TransportKind::Wifi));
+    assert_eq!(device.telemetry_quality, Some(MonitorQuality::Telemetry));
+    assert!(
+        device.recommendations.iter().any(|recommendation| {
+            recommendation.contains("local telemetry is still available")
+        })
+    );
+    assert!(
+        device
+            .recommendations
+            .iter()
+            .any(|recommendation| recommendation.contains("MQTT is disconnected"))
+    );
 }
 
 #[tokio::test]

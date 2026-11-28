@@ -2199,6 +2199,7 @@ mod tests {
             product_name: "E3800LFP".into(),
             model: "E3800LFP".into(),
             source: None,
+            cloud_availability: None,
             quality,
             observed_age_seconds: Some(0),
             telemetry,
