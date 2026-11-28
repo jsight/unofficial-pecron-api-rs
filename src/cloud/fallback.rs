@@ -327,7 +327,6 @@ mod tests {
             false,
         );
         assert!(rest_fallback_required);
-        let started = tokio::time::Instant::now();
         let properties = client
             .get_device_properties_with_retry(
                 &mut device,
@@ -336,10 +335,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(properties.battery_percentage, Some(88));
-        assert_eq!(
-            tokio::time::Instant::now() - started,
-            Duration::from_secs(3)
-        );
+        // Retry delays are asserted without sockets in
+        // cloud_retries_are_bounded_and_double_to_the_cap. This integration
+        // contract checks the actual HTTP retry and response instead of mixing
+        // the paused Tokio clock with platform-specific socket readiness.
         let requests = server.await.unwrap();
         assert_eq!(requests.len(), 2);
         assert!(
@@ -383,7 +382,6 @@ mod tests {
         let mut client = CloudClient::with_test_endpoint(Region::US, endpoint);
         client.set_test_access_token("synthetic-token");
         let mut device = test_device();
-        let started = tokio::time::Instant::now();
         let error = client
             .get_device_properties_with_retry(
                 &mut device,
@@ -392,10 +390,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, PecronError::Http(_)));
-        assert_eq!(
-            tokio::time::Instant::now() - started,
-            Duration::from_secs(6)
-        );
+        // Exact retry delays are covered by cloud_retries_are_bounded_and_double_to_the_cap;
+        // this socket test verifies the configured attempt limit.
         assert_eq!(server.await.unwrap().len(), 3);
     }
 

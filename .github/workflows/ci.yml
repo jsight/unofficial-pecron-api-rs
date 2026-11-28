@@ -104,11 +104,12 @@ jobs:
         shell: bash
         run: |
           failed_tests="$(grep -E '^test .* \.\.\. FAILED$' "$RUNNER_TEMP/cargo-test.log" | sed -E 's/^test (.*) \.\.\. FAILED$/\1/' || true)"
+          failure_detail="$(grep -E 'panicked at|assertion .*failed|retry elapsed|^  (left|right):' "$RUNNER_TEMP/cargo-test.log" | tail -n 20 | tr '\n' ';' || true)"
           if [[ -z "$failed_tests" ]]; then
-            echo "::error title=Rust test failure::cargo test failed; inspect the test output summary."
+            echo "::error title=Rust test failure::cargo test failed; inspect the test output summary. $failure_detail"
           else
             while IFS= read -r test_name; do
-              echo "::error title=Failed Rust test::$test_name"
+              echo "::error title=Failed Rust test::$test_name :: $failure_detail"
             done <<< "$failed_tests"
           fi
 
