@@ -88,4 +88,8 @@ windows_drive_archive="$test_root/windows-drive-output/pecron-v0.1.0-x86_64-pc-w
 test -f "$windows_drive_archive"
 tar -tzf "$windows_drive_archive" > "$test_root/windows-drive-archive-files.txt"
 grep -Fxq pecron.exe "$test_root/windows-drive-archive-files.txt"
-printf 'CLI archive contents and executable contract passed\n'
+if ! grep -A4 -F 'uses: actions/download-artifact@v6' "$repo_root/.github/workflows/release.yml" | grep -Fq 'pattern: pecron-*'; then
+    echo "Release workflow must download only pecron-* CLI archives" >&2
+    exit 1
+fi
+printf 'CLI archive and release artifact contracts passed\n'

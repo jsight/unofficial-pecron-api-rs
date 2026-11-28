@@ -26,7 +26,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install Linux BLE build dependencies
         run: sudo apt-get update && sudo apt-get install --yes libdbus-1-dev pkg-config
-      - name: Test CLI archive packaging, including Windows drive paths
+      - name: Test CLI archive and release artifact contracts
         run: scripts/test-cli-package.sh
       - name: Check formatting
         run: cargo fmt --all -- --check

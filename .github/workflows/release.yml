@@ -109,6 +109,7 @@ jobs:
       - uses: actions/download-artifact@v6
         with:
           path: dist
+          pattern: pecron-*
           merge-multiple: true
       - name: Create checksums
         run: cd dist && sha256sum pecron-*.tar.gz > SHA256SUMS

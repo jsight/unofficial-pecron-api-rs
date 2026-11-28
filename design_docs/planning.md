@@ -887,17 +887,30 @@
 - Fixed `scripts/package-cli.sh` to translate Windows drive-letter output paths
   through `cygpath -u`. Extended `scripts/test-cli-package.sh` with a mocked
   `D:\a\_temp\pecron-release` conversion case and added the package contract
-  to Linux CI. The local package contract passes. The source tag currently
-  points at `b23aafc`; retry requires the updated fix commit and tag.
+  to Linux CI. The local package contract passes. GitHub Actions run
+  [46124696816](https://github.com/jsight/unofficial-pecron-api-rs/actions/runs/46124696816)
+  passed all nine CI jobs on `7d60bd3`. Release retry
+  [46125027213](https://github.com/jsight/unofficial-pecron-api-rs/actions/runs/46125027213)
+  passed all five CLI target builds/tests, both add-on images, and the Windows
+  archive-creation step. Its publish job failed during artifact download after
+  discovering two Buildx `.dockerbuild` artifacts alongside the five CLI
+  archives; download-artifact tried to fetch all seven and exceeded its retry
+  limit. The release-create step did not run, so no GitHub Release was created.
+- Restricted `actions/download-artifact` to `pattern: pecron-*` and extended
+  `scripts/test-cli-package.sh` to assert the filter, so Buildx records are not
+  included in release asset collection. The package and release-artifact
+  contract and YAML assertion pass locally. The `v0.1.0` tag points to
+  `7d60bd3`; the updated workflow needs a new commit/tag run.
 
 **Research date:** 2026-11-27\
 **Workspace:** `unofficial-pecron-api-rs`\
 **Status:** Research and the GUR work breakdown are complete across 30 child
 tasks. Tasks `.1`–`.22`, `.24`–`.27`, `.29`, and `.30` are closed. `.23` has
 four gates passed and its cross-platform release gate failed on the Windows
-archive path issue; it remains in progress. `.28` has one failed artifact gate
-and one pending release-removal gate. The local fix and regression contract
-pass; both tasks await the hosted retry. Parent acceptance remains open.
+release artifact issue; it remains in progress. `.28` has one failed artifact
+gate and one pending release-removal gate. Windows path normalization is
+validated in release CI; the new artifact filter passes its local contract.
+Both tasks await another hosted release retry. Parent acceptance remains open.
 
 Release engineering follow-up is tracked by GUR tasks `.29` (initial commit),
 `.30` (cross-platform CI), and `.28` (versioned release pipeline). The release
