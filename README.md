@@ -1,5 +1,10 @@
 # unofficial-pecron-api-rs
 
+**Experimental.**
+
+The Rust parity audit used the Python `pecron-monitor` code at
+[`284af0534d995bf67d5ece53ca7f203c9d7495e4`](https://github.com/attractify-logan/pecron-monitor/commit/284af0534d995bf67d5ece53ca7f203c9d7495e4).
+
 Rust library and tools for Pecron portable power stations. The project is
 designed as a library first, with cloud, Wi-Fi TCP, and BLE transports and
 optional monitoring/integration surfaces.
