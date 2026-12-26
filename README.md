@@ -5,8 +5,8 @@
 **Experimental.** An unofficial Rust library and set of tools for Pecron power
 stations.
 
-The Rust parity audit used the Python `pecron-monitor` code at
-[`284af0534d995bf67d5ece53ca7f203c9d7495e4`](https://github.com/attractify-logan/pecron-monitor/commit/284af0534d995bf67d5ece53ca7f203c9d7495e4).
+The reviewed Python `pecron-monitor` parity baseline is
+[`9d31a5e4a647b9c2db1c9073bebd55b2ac2a195a`](https://github.com/attractify-logan/pecron-monitor/commit/9d31a5e4a647b9c2db1c9073bebd55b2ac2a195a) (v0.8.9).
 
 ## Choose a task
 
