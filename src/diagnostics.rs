@@ -8,15 +8,44 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    io::Write,
     time::{SystemTime, UNIX_EPOCH},
 };
+
+pub(crate) fn warn_state_read(target: &str, message: std::fmt::Arguments<'_>) {
+    if log::log_enabled!(target: target, log::Level::Warn) {
+        log::warn!(target: target, "{message}");
+    } else {
+        // Standalone binaries have no log subscriber by default.
+        let _ = writeln!(std::io::stderr().lock(), "{message}");
+    }
+}
+
+static PRINT_LOCAL_READ_DEBUG: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "cli")]
+pub(crate) fn set_verbose_local_reads(enabled: bool) {
+    PRINT_LOCAL_READ_DEBUG.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn debug_local_read(message: std::fmt::Arguments<'_>) {
+    const TARGET: &str = "pecron::local_tcp";
+    if log::log_enabled!(target: TARGET, log::Level::Debug) {
+        log::debug!(target: TARGET, "{message}");
+    } else if PRINT_LOCAL_READ_DEBUG.load(std::sync::atomic::Ordering::Relaxed) {
+        let _ = writeln!(std::io::stderr().lock(), "{message}");
+    }
+}
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::{
-    AppConfig, CloudClient, Device, DeviceStatus, PecronError, Result, TslProperty,
+    AccountDeviceSnapshot, AppConfig, CloudClient, Device, DeviceStatus, PecronError, Result,
+    TslProperty,
+    cloud_api::match_account_device,
     config::{ConfigDevice, ConfigRegion},
     telemetry::{DeviceTelemetry, SENSOR_FIELD_MAPPINGS},
     transport::selection::TransportKind,
@@ -27,6 +56,13 @@ use crate::{
 pub trait CloudDiagnosticApi: Send + Sync {
     /// List the devices bound to the already authenticated account.
     async fn list_bound_devices(&self) -> Result<Vec<Device>>;
+
+    /// List bound devices and optionally provide tri-state availability.
+    async fn list_bound_devices_with_status(
+        &self,
+    ) -> Result<(Vec<Device>, Option<AccountDeviceSnapshot>)> {
+        Ok((self.list_bound_devices().await?, None))
+    }
 
     /// Read product keys and names from the product catalog.
     async fn product_catalog(&self) -> Result<Map<String, Value>>;
@@ -39,6 +75,13 @@ pub trait CloudDiagnosticApi: Send + Sync {
 impl CloudDiagnosticApi for CloudClient {
     async fn list_bound_devices(&self) -> Result<Vec<Device>> {
         self.get_devices().await
+    }
+
+    async fn list_bound_devices_with_status(
+        &self,
+    ) -> Result<(Vec<Device>, Option<AccountDeviceSnapshot>)> {
+        let (devices, status) = self.get_devices_with_status().await?;
+        Ok((devices, Some(status)))
     }
 
     async fn product_catalog(&self) -> Result<Map<String, Value>> {
@@ -285,7 +328,7 @@ impl DiagnosticReport {
                 .as_ref()
                 .is_some_and(|password| !password.is_empty());
         let account_devices = if let Some(cloud) = cloud {
-            Some(cloud.list_bound_devices().await)
+            Some(cloud.list_bound_devices_with_status().await)
         } else {
             None
         };
@@ -320,7 +363,7 @@ impl DiagnosticReport {
         if let Some(cloud) = cloud {
             let mut queried_products = HashSet::new();
             for configured in &config.devices {
-                let product_cache_key = configured.product_key.to_ascii_lowercase();
+                let product_cache_key = configured.product_key.clone();
                 if queried_products.insert(product_cache_key.clone()) {
                     let query_device = config_device_as_device(configured);
                     let result = cloud
@@ -337,40 +380,23 @@ impl DiagnosticReport {
             let account_match = account_devices
                 .as_ref()
                 .and_then(|result| result.as_ref().ok())
-                .and_then(|account_devices| {
-                    account_devices
-                        .iter()
-                        .find(|device| {
-                            device
-                                .product_key
-                                .eq_ignore_ascii_case(&configured.product_key)
-                                && device
-                                    .device_key
-                                    .eq_ignore_ascii_case(&configured.device_key)
-                        })
-                        .map(|device| (device, true))
-                        .or_else(|| {
-                            account_devices
-                                .iter()
-                                .find(|device| {
-                                    device
-                                        .device_key
-                                        .eq_ignore_ascii_case(&configured.device_key)
-                                })
-                                .map(|device| (device, false))
-                        })
+                .and_then(|(devices, status)| {
+                    let device = match_account_device(
+                        &configured.product_key,
+                        &configured.device_key,
+                        devices,
+                    )?;
+                    let exact = device.product_key == configured.product_key;
+                    let online = match status {
+                        Some(status) => status.online(device),
+                        None => Some(device.online),
+                    };
+                    Some((online, exact))
                 });
             let catalog_model = catalog
                 .as_ref()
                 .and_then(|result| result.as_ref().ok())
-                .and_then(|products| {
-                    products
-                        .iter()
-                        .find(|(product_key, _)| {
-                            product_key.eq_ignore_ascii_case(&configured.product_key)
-                        })
-                        .map(|(_, model)| model)
-                })
+                .and_then(|products| products.get(&configured.product_key))
                 .and_then(Value::as_str)
                 .map(str::to_owned);
             let product_catalog = match (&catalog, &catalog_model) {
@@ -412,7 +438,7 @@ impl DiagnosticReport {
                     "No authenticated cloud reader was supplied",
                 ),
             };
-            let product_tsl = match tsl_cache.get(&configured.product_key.to_ascii_lowercase()) {
+            let product_tsl = match tsl_cache.get(&configured.product_key) {
                 Some(Ok(properties)) if properties.is_empty() => check(
                     DiagnosticState::Warning,
                     "Product TSL was read but contains no properties",
@@ -425,7 +451,7 @@ impl DiagnosticReport {
                 ),
             };
             let control_catalog = tsl_cache
-                .get(&configured.product_key.to_ascii_lowercase())
+                .get(&configured.product_key)
                 .and_then(|result| result.as_ref().ok())
                 .map(|properties| ControlCatalog::from_tsl(properties));
             let mut recommendations = Vec::new();
@@ -458,7 +484,7 @@ impl DiagnosticReport {
                         .into(),
                 );
             }
-            if configured.ble_enabled && configured.ble_address.is_none() {
+            if configured.uses_ble() && configured.ble_address.is_none() {
                 recommendations
                     .push("Scan for a unique BLE advertisement or configure its address".into());
             }
@@ -529,7 +555,7 @@ impl DiagnosticReport {
                     .as_ref()
                     .is_some_and(|key| !key.is_empty()),
                 lan_ip_configured: configured.lan_ip.is_some(),
-                ble_enabled: configured.ble_enabled,
+                ble_enabled: configured.uses_ble(),
                 ble_address_configured: configured.ble_address.is_some(),
                 account_binding,
                 product_catalog,
@@ -542,7 +568,7 @@ impl DiagnosticReport {
                             .as_ref()
                             .and_then(|cloud| cloud.online)
                     })
-                    .or_else(|| account_match.map(|(device, _)| device.online)),
+                    .or_else(|| account_match.and_then(|(online, _)| online)),
                 control_catalog,
                 selected_transport: status.and_then(|status| status.source),
                 observed_age_seconds: status.and_then(|status| status.observed_age_seconds),
@@ -643,10 +669,18 @@ pub fn inspect_telemetry(device_key: &str, telemetry: &DeviceTelemetry) -> RawIn
 pub fn redact_sensitive_value(value: &Value) -> Value {
     match value {
         Value::Object(object) => {
+            let sensitive_attribute = object
+                .get("resourceCode")
+                .or_else(|| object.get("code"))
+                .and_then(Value::as_str)
+                .is_some_and(sensitive_key);
             let sanitized = object
                 .iter()
                 .map(|(key, value)| {
-                    let value = if sensitive_key(key) {
+                    let is_attribute_value =
+                        matches!(key.as_str(), "resourceValce" | "resourceValue" | "value");
+                    let value = if sensitive_key(key) || (sensitive_attribute && is_attribute_value)
+                    {
                         Value::String("[REDACTED]".into())
                     } else {
                         redact_sensitive_value(value)
@@ -676,7 +710,7 @@ pub fn redact_sensitive_value(value: &Value) -> Value {
     }
 }
 
-fn sensitive_key(key: &str) -> bool {
+pub(crate) fn sensitive_key(key: &str) -> bool {
     let normalized: String = key
         .chars()
         .filter(|character| character.is_ascii_alphanumeric())
@@ -699,6 +733,7 @@ fn sensitive_key(key: &str) -> bool {
         "accesskey",
         "refreshkey",
         "apikey",
+        "productkey",
     ]
     .iter()
     .any(|needle| normalized.contains(needle))

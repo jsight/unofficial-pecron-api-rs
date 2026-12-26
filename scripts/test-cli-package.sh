@@ -29,11 +29,14 @@ docs/
 docs/alerts.md
 docs/automation-and-restore.md
 docs/cli.md
+docs/home-assistant-addon-reference.md
 docs/home-assistant-addon.md
+docs/library-api-reference.md
 docs/library-api.md
 docs/model-support.md
 docs/parity-and-limitations.md
 docs/releasing.md
+docs/tui.md
 examples/
 examples/embedding.rs
 pecron
@@ -48,6 +51,7 @@ if grep -Fq '](design_docs/' "$repo_root/README.md"; then
     exit 1
 fi
 tar -xzf "$archive" -C "$test_root/out"
+python3 "$repo_root/scripts/check-markdown-links.py" "$test_root/out"
 output=$("$test_root/out/pecron")
 test "$output" = "synthetic pecron package test"
 

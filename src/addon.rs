@@ -17,6 +17,15 @@ use serde::{Deserialize, Serialize};
 use crate::{AppConfig, ConfigStore, PecronError, Result, SecretString, TransportMode};
 
 static HEALTH_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+const MIN_ADDON_POLL_INTERVAL_SECONDS: u64 = 5;
+const MAX_ADDON_POLL_INTERVAL_SECONDS: u64 = 3_600;
+const DEFAULT_HEALTH_POLL_INTERVAL_SECONDS: u64 = 70;
+const DEFAULT_HEALTH_MAX_AGE_SECONDS: u64 = 300;
+const HEALTH_CYCLE_GRACE_SECONDS: u64 = 60;
+
+fn default_health_poll_interval_seconds() -> u64 {
+    DEFAULT_HEALTH_POLL_INTERVAL_SECONDS
+}
 
 /// Supervisor options validated before any cloud or device connection starts.
 #[derive(Debug)]
@@ -28,6 +37,22 @@ impl AddonOptions {
     /// Parse Home Assistant Supervisor's JSON options without reflecting
     /// malformed input (which may contain a password) into the error.
     pub fn parse_json(bytes: &[u8]) -> Result<Self> {
+        Self::parse_json_inner(bytes, None)
+    }
+
+    /// Parse Supervisor runtime options, disabling and reporting invalid alert
+    /// destinations without interrupting otherwise valid monitoring.
+    pub fn parse_json_for_monitoring(
+        bytes: &[u8],
+        mut report_invalid_destination: impl FnMut(&PecronError),
+    ) -> Result<Self> {
+        Self::parse_json_inner(bytes, Some(&mut report_invalid_destination))
+    }
+
+    fn parse_json_inner(
+        bytes: &[u8],
+        report_invalid_destination: Option<&mut dyn FnMut(&PecronError)>,
+    ) -> Result<Self> {
         let mut value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| {
             PecronError::InvalidInput(
                 "Supervisor options JSON is invalid (details redacted)".into(),
@@ -35,12 +60,30 @@ impl AddonOptions {
         })?;
         validate_option_keys(&value)?;
         normalize_json_device_options(&mut value)?;
-        let config: AppConfig = serde_json::from_value(value).map_err(|_| {
+        normalize_json_rule_options(&mut value)?;
+        let mut config: AppConfig = serde_json::from_value(value).map_err(|_| {
             PecronError::InvalidInput(
                 "Supervisor options do not match the supported schema (details redacted)".into(),
             )
         })?;
+        for rule in &config.rules {
+            crate::rules::validate_rule_config(rule).map_err(|_| {
+                PecronError::InvalidInput(
+                    "Supervisor automation rule is invalid (details redacted)".into(),
+                )
+            })?;
+        }
+        if let Some(report) = report_invalid_destination {
+            config.alerts.disable_invalid_destinations(report);
+        }
         config.validate()?;
+        if !(MIN_ADDON_POLL_INTERVAL_SECONDS..=MAX_ADDON_POLL_INTERVAL_SECONDS)
+            .contains(&config.poll_interval)
+        {
+            return Err(PecronError::InvalidInput(
+                "Supervisor poll_interval must be between 5 and 3600 seconds".into(),
+            ));
+        }
         if !config.home_assistant.enabled {
             return Err(PecronError::InvalidInput(
                 "Home Assistant MQTT discovery must be enabled for this add-on".into(),
@@ -51,7 +94,7 @@ impl AddonOptions {
                 "at least one Pecron device must be configured".into(),
             ));
         }
-        let mqtt = &config.home_assistant;
+        let mqtt = &mut config.home_assistant;
         if mqtt
             .mqtt_host
             .as_deref()
@@ -61,19 +104,11 @@ impl AddonOptions {
                 "Home Assistant MQTT host is required".into(),
             ));
         }
-        if mqtt
-            .mqtt_username
-            .as_ref()
-            .is_some_and(|user| user.is_empty())
-            || mqtt
-                .mqtt_password
-                .as_ref()
-                .is_some_and(SecretString::is_empty)
-            || mqtt.mqtt_username.is_some() != mqtt.mqtt_password.is_some()
-        {
-            return Err(PecronError::InvalidInput(
-                "Home Assistant MQTT username and password must be configured together".into(),
-            ));
+        // Upstream only enables broker authentication with a nonempty
+        // username. Avoid persisting an orphan password we will never send.
+        if mqtt.mqtt_username.as_deref().is_none_or(str::is_empty) {
+            mqtt.mqtt_username = None;
+            mqtt.mqtt_password = None;
         }
         if requires_cloud_credentials(config.transport)
             && !(config
@@ -173,6 +208,54 @@ fn normalize_json_device_options(value: &mut serde_json::Value) -> Result<()> {
     Ok(())
 }
 
+fn normalize_json_rule_options(value: &mut serde_json::Value) -> Result<()> {
+    let Some(object) = value.as_object_mut() else {
+        return Ok(());
+    };
+    let Some(encoded) = object.remove("rules_json") else {
+        return Ok(());
+    };
+    let encoded = encoded.as_str().ok_or_else(|| {
+        PecronError::InvalidInput("Supervisor rules_json must be provided as text".into())
+    })?;
+    let rules = if encoded.trim().is_empty() {
+        serde_json::Value::Array(Vec::new())
+    } else {
+        serde_json::from_str(encoded).map_err(|_| {
+            PecronError::InvalidInput(
+                "Supervisor automation rules JSON is invalid (details redacted)".into(),
+            )
+        })?
+    };
+    let rules = rules.as_array().ok_or_else(|| {
+        PecronError::InvalidInput("Supervisor automation rules must be a JSON array".into())
+    })?;
+    const ALLOWED_RULE_FIELDS: &[&str] = &[
+        "name",
+        "device_key",
+        "condition",
+        "action",
+        "cooldown_minutes",
+    ];
+    for rule in rules {
+        let Some(fields) = rule.as_object() else {
+            return Err(PecronError::InvalidInput(
+                "Supervisor automation rule must be an object".into(),
+            ));
+        };
+        if fields
+            .keys()
+            .any(|field| !ALLOWED_RULE_FIELDS.contains(&field.as_str()))
+        {
+            return Err(PecronError::InvalidInput(
+                "Supervisor automation rule has an unsupported field".into(),
+            ));
+        }
+    }
+    object.insert("rules".into(), serde_json::Value::Array(rules.clone()));
+    Ok(())
+}
+
 fn validate_option_keys(value: &serde_json::Value) -> Result<()> {
     fn keys(value: &serde_json::Value, allowed: &[&str]) -> Result<()> {
         let Some(object) = value.as_object() else {
@@ -194,11 +277,31 @@ fn validate_option_keys(value: &serde_json::Value) -> Result<()> {
             "region",
             "transport",
             "poll_interval",
+            "cloud_retry_interval",
+            "mqtt_reconnect_interval",
+            "high_frequency_warmup_seconds",
+            "high_freq_warmup_seconds",
             "devices",
+            "rules_json",
+            "restore_outputs_after_shutdown",
             "homeassistant",
             "alerts",
         ],
     )?;
+    if let Some(restore) = value.get("restore_outputs_after_shutdown") {
+        keys(
+            restore,
+            &[
+                "enabled",
+                "shutdown_threshold_pct",
+                "shutdown_threshold_voltage",
+                "minimum_offline_seconds",
+                "retry_interval_seconds",
+                "retry_timeout_seconds",
+                "snapshot_max_age_seconds",
+            ],
+        )?;
+    }
     if let Some(devices) = value.get("devices").and_then(serde_json::Value::as_array) {
         for device in devices {
             keys(
@@ -232,8 +335,10 @@ fn validate_option_keys(value: &serde_json::Value) -> Result<()> {
                 "mqtt_user",
                 "mqtt_username",
                 "mqtt_password",
+                "retry_interval",
                 "discovery_prefix",
                 "clear_discovery_on_startup",
+                "stale_after_seconds",
                 "energy_sensors",
                 "energy_state_path",
                 "energy_max_gap_seconds",
@@ -246,6 +351,7 @@ fn validate_option_keys(value: &serde_json::Value) -> Result<()> {
             &[
                 "low_battery_percent",
                 "cooldown_minutes",
+                "recovery_notifications",
                 "telegram",
                 "ntfy",
                 "webhook",
@@ -277,6 +383,10 @@ pub struct AddonHealth {
     pub healthy: bool,
     /// Milliseconds since the Unix epoch when the cycle completed.
     pub updated_at_unix_ms: u64,
+    /// Validated Supervisor cadence used for this managed monitor runtime.
+    /// Older health snapshots without this field use the 70-second default.
+    #[serde(default = "default_health_poll_interval_seconds")]
+    pub poll_interval_seconds: u64,
     /// Number of configured devices in the latest cycle.
     pub device_count: usize,
     /// Number of devices without current telemetry.
@@ -286,15 +396,34 @@ pub struct AddonHealth {
 }
 
 impl AddonHealth {
+    /// Default healthcheck age bound: at least five minutes, or one configured
+    /// poll interval plus a bounded minute for completing/scheduling the next
+    /// monitor cycle, whichever is longer.
+    pub fn default_health_max_age(&self) -> Duration {
+        Duration::from_secs(
+            self.poll_interval_seconds
+                .saturating_add(HEALTH_CYCLE_GRACE_SECONDS)
+                .max(DEFAULT_HEALTH_MAX_AGE_SECONDS),
+        )
+    }
+
     /// Whether a health snapshot is recent enough for the container check.
     pub fn is_fresh(&self, now_unix_ms: u64, max_age: Duration) -> bool {
-        self.healthy
-            && now_unix_ms.saturating_sub(self.updated_at_unix_ms)
-                <= max_age.as_millis().try_into().unwrap_or(u64::MAX)
+        let Some(age_ms) = now_unix_ms.checked_sub(self.updated_at_unix_ms) else {
+            return false;
+        };
+        self.healthy && age_ms <= max_age.as_millis().try_into().unwrap_or(u64::MAX)
     }
 
     /// Atomically write a private, secret-free health snapshot.
     pub fn write_private(&self, path: &Path) -> Result<()> {
+        if !(MIN_ADDON_POLL_INTERVAL_SECONDS..=MAX_ADDON_POLL_INTERVAL_SECONDS)
+            .contains(&self.poll_interval_seconds)
+        {
+            return Err(PecronError::InvalidInput(
+                "health snapshot poll interval is invalid".into(),
+            ));
+        }
         let parent = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -350,6 +479,33 @@ impl AddonHealth {
 
     /// Load health state and reject missing, invalid, symlink, or stale files.
     pub fn read_fresh(path: &Path, now_unix_ms: u64, max_age: Duration) -> Result<Self> {
+        let health = Self::read_private(path)?;
+        if !health.is_fresh(now_unix_ms, max_age) {
+            return Err(PecronError::InvalidInput(
+                "add-on health snapshot is stale or unhealthy".into(),
+            ));
+        }
+        Ok(health)
+    }
+
+    /// Apply the executable healthcheck's cadence-aware default, or its
+    /// explicit positive max-age override, to a persisted heartbeat.
+    pub fn read_fresh_for_healthcheck(
+        path: &Path,
+        now_unix_ms: u64,
+        max_age_override: Option<Duration>,
+    ) -> Result<Self> {
+        let health = Self::read_private(path)?;
+        let max_age = max_age_override.unwrap_or_else(|| health.default_health_max_age());
+        if !health.is_fresh(now_unix_ms, max_age) {
+            return Err(PecronError::InvalidInput(
+                "add-on health snapshot is stale or unhealthy".into(),
+            ));
+        }
+        Ok(health)
+    }
+
+    fn read_private(path: &Path) -> Result<Self> {
         let metadata = fs::symlink_metadata(path)
             .map_err(|_| PecronError::InvalidInput("health snapshot is unavailable".into()))?;
         if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -362,9 +518,11 @@ impl AddonHealth {
                 .map_err(|_| PecronError::InvalidInput("health snapshot cannot be read".into()))?,
         )
         .map_err(|_| PecronError::InvalidInput("health snapshot is invalid".into()))?;
-        if !health.is_fresh(now_unix_ms, max_age) {
+        if !(MIN_ADDON_POLL_INTERVAL_SECONDS..=MAX_ADDON_POLL_INTERVAL_SECONDS)
+            .contains(&health.poll_interval_seconds)
+        {
             return Err(PecronError::InvalidInput(
-                "add-on health snapshot is stale or unhealthy".into(),
+                "health snapshot poll interval is invalid".into(),
             ));
         }
         Ok(health)
@@ -401,9 +559,130 @@ mod tests {
             "homeassistant": {
                 "enabled": true,
                 "mqtt_host": "core-mosquitto",
-                "mqtt_port": 1883
+                "mqtt_port": 1883,
+                "stale_after_seconds": 600
             }
         })
+    }
+
+    #[test]
+    fn home_assistant_mqtt_reconnect_validates_supervisor_option_and_defaults() {
+        let mut options = local_options();
+        let interval = |options: &serde_json::Value| {
+            let parsed = AddonOptions::parse_json(&serde_json::to_vec(options).unwrap())?;
+            crate::HomeAssistantMqttConfig::from_app_config(&parsed.config().home_assistant)
+                .map(|config| config.retry_interval)
+        };
+        assert_eq!(interval(&options).unwrap(), Duration::from_secs(60));
+        options["homeassistant"]["retry_interval"] = json!(47);
+        assert_eq!(interval(&options).unwrap(), Duration::from_secs(47));
+        options["homeassistant"]["retry_interval"] = json!(0);
+        assert!(
+            interval(&options)
+                .unwrap_err()
+                .to_string()
+                .contains("retry_interval")
+        );
+        options["homeassistant"]["retry_interval"] = json!(-1);
+        assert!(interval(&options).is_err());
+    }
+
+    #[tokio::test]
+    async fn managed_invalid_alert_channel_does_not_disable_monitor_or_valid_channels_addon() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::{
+            AlertChannel, AlertConfig, AlertDeliveryError, AlertManager, AlertNotification,
+            AlertSender,
+        };
+
+        #[derive(Default)]
+        struct RecordingSender(Mutex<Vec<AlertChannel>>);
+
+        #[async_trait::async_trait]
+        impl AlertSender for RecordingSender {
+            async fn send(
+                &self,
+                _config: &AlertConfig,
+                channel: AlertChannel,
+                _notification: &AlertNotification,
+            ) -> Result<(), AlertDeliveryError> {
+                self.0.lock().unwrap().push(channel);
+                Ok(())
+            }
+        }
+
+        let valid_endpoint = json!({"enabled":true, "url":"https://alerts.example.invalid/valid"});
+        let cases = [
+            (
+                json!({
+                    "telegram":{"enabled":true,"bot_token":"private-bot-token"},
+                    "ntfy":{"enabled":true},
+                    "webhook":valid_endpoint,
+                }),
+                vec!["Telegram", "ntfy"],
+                AlertChannel::Webhook,
+            ),
+            (
+                json!({
+                    "telegram":{"enabled":true,"chat_id":"2000"},
+                    "ntfy":valid_endpoint,
+                    "webhook":{"enabled":true},
+                }),
+                vec!["Telegram", "webhook"],
+                AlertChannel::Ntfy,
+            ),
+            (
+                json!({
+                    "telegram":{"enabled":true,"bot_token":"private-bot-token","chat_id":"2000"},
+                    "ntfy":{"enabled":true,"url":"ftp://alerts.example.invalid/private-url"},
+                    "webhook":{"enabled":true,"url":"https://operator:private-url@alerts.example.invalid/"},
+                }),
+                vec!["ntfy", "webhook"],
+                AlertChannel::Telegram,
+            ),
+        ];
+        for (alert_options, channels_reported, expected_channel) in cases {
+            let mut options = local_options();
+            options["alerts"] = alert_options;
+            let bytes = serde_json::to_vec(&options).unwrap();
+            assert!(AddonOptions::parse_json(&bytes).is_err());
+            let mut warnings = Vec::new();
+            let addon = AddonOptions::parse_json_for_monitoring(&bytes, |error| {
+                warnings.push(error.to_string());
+            })
+            .unwrap();
+            assert_eq!(addon.config().devices.len(), 1);
+            assert_eq!(warnings.len(), channels_reported.len());
+            for (warning, channel) in warnings.iter().zip(channels_reported) {
+                assert!(warning.contains(channel));
+                assert!(!warning.contains("private-"));
+                assert!(!warning.contains("alerts.example.invalid"));
+            }
+            let directory =
+                std::env::temp_dir().join(format!("pecron-addon-alerts-{}", uuid::Uuid::new_v4()));
+            let path = addon.persist_private_config(&directory).unwrap();
+            let mut config = ConfigStore::new(path).load().unwrap();
+            fs::remove_dir_all(directory).unwrap();
+            config.alerts.cooldown_minutes = Some(1);
+            let delivery = Arc::new(RecordingSender::default());
+            let mut manager = AlertManager::with_sender(config.alerts, delivery.clone()).unwrap();
+            for (time, expected) in [(10_000.0, true), (10_060.0, false), (10_061.0, true)] {
+                let report = manager
+                    .observe_at("D1", None, 10.0, Some(51.2), Some(0), time)
+                    .await
+                    .unwrap();
+                assert_eq!(report.notification.is_some(), expected);
+            }
+            assert_eq!(
+                *delivery.0.lock().unwrap(),
+                [expected_channel, expected_channel]
+            );
+
+            options["alerts"]["low_battery_percent"] = json!(101);
+            let bytes = serde_json::to_vec(&options).unwrap();
+            assert!(AddonOptions::parse_json_for_monitoring(&bytes, |_| {}).is_err());
+        }
     }
 
     #[test]
@@ -421,6 +700,89 @@ mod tests {
 
         let mut options = local_options();
         options["homeassistant"]["mqtt_password"] = json!("orphan-password");
+        let parsed = AddonOptions::parse_json(&serde_json::to_vec(&options).unwrap()).unwrap();
+        assert!(parsed.config().home_assistant.mqtt_username.is_none());
+        assert!(parsed.config().home_assistant.mqtt_password.is_none());
+    }
+
+    #[test]
+    fn addon_cloud_recovery_interval_is_configurable() {
+        let mut options = local_options();
+        let defaults = AddonOptions::parse_json(&serde_json::to_vec(&options).unwrap()).unwrap();
+        assert_eq!(defaults.config().cloud_retry_interval, 300);
+
+        for seconds in [0, 600] {
+            options["cloud_retry_interval"] = json!(seconds);
+            let parsed = AddonOptions::parse_json(&serde_json::to_vec(&options).unwrap()).unwrap();
+            assert_eq!(parsed.config().cloud_retry_interval, seconds);
+        }
+    }
+
+    #[test]
+    fn mqtt_connack_rebuild_honors_configured_boundary_in_supervisor_options() {
+        let mut options = local_options();
+        let defaults = AddonOptions::parse_json(&serde_json::to_vec(&options).unwrap()).unwrap();
+        assert_eq!(defaults.config().mqtt_reconnect_interval, 60);
+        for seconds in [0, 7, 120] {
+            options["mqtt_reconnect_interval"] = json!(seconds);
+            let parsed = AddonOptions::parse_json(&serde_json::to_vec(&options).unwrap()).unwrap();
+            assert_eq!(parsed.config().mqtt_reconnect_interval, seconds);
+        }
+    }
+
+    #[test]
+    fn addon_reporting_warmup_cleans_up_before_cloud_shutdown_options_validate() {
+        let mut options = local_options();
+        let parse = |options: &serde_json::Value| {
+            AddonOptions::parse_json(&serde_json::to_vec(options).unwrap())
+        };
+        assert_eq!(
+            parse(&options)
+                .unwrap()
+                .config()
+                .high_frequency_warmup_seconds,
+            60
+        );
+        for seconds in [0, 45, 3_600] {
+            options["high_frequency_warmup_seconds"] = json!(seconds);
+            assert_eq!(
+                parse(&options)
+                    .unwrap()
+                    .config()
+                    .high_frequency_warmup_seconds,
+                seconds
+            );
+        }
+        options["high_frequency_warmup_seconds"] = json!(3_601);
+        assert!(parse(&options).is_err());
+        options["high_freq_warmup_seconds"] = json!(0);
+        assert!(parse(&options).is_err());
+        options
+            .as_object_mut()
+            .unwrap()
+            .remove("high_frequency_warmup_seconds");
+        assert_eq!(
+            parse(&options)
+                .unwrap()
+                .config()
+                .high_frequency_warmup_seconds,
+            0
+        );
+    }
+
+    #[test]
+    fn addon_poll_interval_matches_the_supervisor_schema_bounds() {
+        let mut options = local_options();
+        options["poll_interval"] = json!(5);
+        assert!(AddonOptions::parse_json(&serde_json::to_vec(&options).unwrap()).is_ok());
+
+        options["poll_interval"] = json!(3_600);
+        assert!(AddonOptions::parse_json(&serde_json::to_vec(&options).unwrap()).is_ok());
+
+        options["poll_interval"] = json!(4);
+        assert!(AddonOptions::parse_json(&serde_json::to_vec(&options).unwrap()).is_err());
+
+        options["poll_interval"] = json!(3_601);
         assert!(AddonOptions::parse_json(&serde_json::to_vec(&options).unwrap()).is_err());
     }
 
@@ -452,6 +814,7 @@ mod tests {
             loaded.home_assistant.energy_state_path,
             Some(data.join("energy-state.json"))
         );
+        assert_eq!(loaded.home_assistant.stale_after_seconds, Some(600.0));
         assert_eq!(loaded.rule_state.path, Some(data.join("rule-state.json")));
         assert_eq!(
             loaded.restore_outputs.state_path,
@@ -461,6 +824,7 @@ mod tests {
         let health = AddonHealth {
             healthy: true,
             updated_at_unix_ms: 1_000,
+            poll_interval_seconds: 5,
             device_count: 1,
             unavailable_count: 0,
             error_class: None,

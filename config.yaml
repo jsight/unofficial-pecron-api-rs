@@ -21,15 +21,24 @@ options:
   region: na
   transport: automatic
   poll_interval: 70
+  cloud_retry_interval: 300
+  mqtt_reconnect_interval: 60
+  high_frequency_warmup_seconds: 60
   devices: []
+  rules_json: ""
+  restore_outputs_after_shutdown:
+    enabled: false
   homeassistant:
     enabled: true
     mqtt_tls: false
+    retry_interval: 60
     discovery_prefix: homeassistant
     clear_discovery_on_startup: false
+    stale_after_seconds: 600
     energy_sensors: false
   alerts:
     cooldown_minutes: 30
+    recovery_notifications: false
     telegram:
       enabled: false
     ntfy:
@@ -42,6 +51,18 @@ schema:
   region: "list(na|eu|cn)"
   transport: "list(automatic|cloud_only|local_only|wifi_only|ble_only|mqtt_only|rest_only)"
   poll_interval: "int(5,3600)"
+  cloud_retry_interval: "int(0,)"
+  mqtt_reconnect_interval: "int(0,)"
+  high_frequency_warmup_seconds: "int(0,3600)"
+  rules_json: "str?"
+  restore_outputs_after_shutdown:
+    enabled: bool
+    shutdown_threshold_pct: "int(0,100)?"
+    shutdown_threshold_voltage: "float(0,)?"
+    minimum_offline_seconds: "int(0,)?"
+    retry_interval_seconds: "int(1,)?"
+    retry_timeout_seconds: "int(1,)?"
+    snapshot_max_age_seconds: "int(0,)?"
   devices:
     - product_key: str
       device_key: str
@@ -51,7 +72,7 @@ schema:
       auth_key: "password?"
       lan_ip: "str?"
       ble_address: "str?"
-      ble: bool
+      ble: "bool?"
       tsl_cache_json: "str?"
       controls_json: "str?"
   homeassistant:
@@ -61,13 +82,16 @@ schema:
     mqtt_tls: bool
     mqtt_user: "str?"
     mqtt_password: "password?"
+    retry_interval: "int(1,)?"
     discovery_prefix: "str?"
     clear_discovery_on_startup: bool
+    stale_after_seconds: "float(1,86400)?"
     energy_sensors: bool
     energy_max_gap_seconds: "float(1,86400)?"
   alerts:
     low_battery_percent: "int(1,100)?"
     cooldown_minutes: "int(0,10080)"
+    recovery_notifications: bool
     telegram:
       enabled: bool
       bot_token: "password?"

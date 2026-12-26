@@ -1,0 +1,21 @@
+services:
+  pecron:
+    build:
+      context: .
+      dockerfile: Dockerfile.cli
+    image: pecron-cli:local
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - type: bind
+        source: ${PECRON_CONFIG_FILE:-./config.local.yaml}
+        target: /config/config.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: volume
+        source: pecron-data
+        target: /data
+
+volumes:
+  pecron-data:

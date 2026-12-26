@@ -24,7 +24,7 @@ impl CloudCredentialSource for StaticCredentials {
 
 #[tokio::test]
 async fn cloud_client_accepts_injected_http_and_host_credentials() {
-    let response = r#"{"code":200,"data":{"accessToken":{"token":"synthetic-access"},"refreshToken":{"token":"synthetic-refresh"}}}"#;
+    let response = r#"{"code":200,"data":{"accessToken":{"token":"header.eyJ1aWQiOiJlbWJlZGVkLXVzZXIifQ.signature"},"refreshToken":{"token":"synthetic-refresh"}}}"#;
     let (address, server) = support::mock_http_once(200, response).await.unwrap();
     let http = reqwest::Client::builder().build().unwrap();
     let endpoint = Url::parse(&format!("http://{address}/")).unwrap();
@@ -34,7 +34,10 @@ async fn cloud_client_accepts_injected_http_and_host_credentials() {
     client.login_with(&StaticCredentials).await.unwrap();
 
     let tokens = client.tokens().unwrap();
-    assert_eq!(tokens.access_token(), "synthetic-access");
+    assert_eq!(
+        tokens.access_token(),
+        "header.eyJ1aWQiOiJlbWJlZGVkLXVzZXIifQ.signature"
+    );
     assert_eq!(tokens.refresh_token(), Some("synthetic-refresh"));
     let debug = format!("{client:?}");
     assert!(!debug.contains("private-password"));

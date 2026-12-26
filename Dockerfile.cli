@@ -1,0 +1,22 @@
+FROM docker.io/library/rust:1.85-alpine3.21 AS builder
+
+# Statically linked musl builds use baseline ARMv8 atomics in vendored D-Bus.
+ENV CFLAGS_aarch64_unknown_linux_musl="-mno-outline-atomics"
+RUN apk add --no-cache build-base musl-dev
+
+WORKDIR /build
+COPY Cargo.toml Cargo.lock README.md ./
+COPY src ./src
+RUN cargo build --release --locked --features vendored-dbus --bin pecron
+
+FROM docker.io/library/alpine:3.21
+RUN apk add --no-cache ca-certificates
+
+COPY --from=builder /build/target/release/pecron /usr/local/bin/pecron
+ENV PECRON_RULE_STATE_PATH=/data/rule-state.json \
+    PECRON_STATE_PATH=/data/pecron-state.json \
+    PECRON_ENERGY_STATE_PATH=/data/energy-state.json
+WORKDIR /data
+
+ENTRYPOINT ["/usr/local/bin/pecron", "--config", "/config/config.yaml"]
+CMD ["monitor"]

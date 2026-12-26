@@ -16,6 +16,7 @@ Alert settings use the upstream YAML shape through `AppConfig`:
 alerts:
   low_battery_percent: 20
   cooldown_minutes: 30
+  recovery_notifications: false
   telegram:
     enabled: false
     bot_token: null
@@ -35,6 +36,11 @@ for LAN ntfy/webhook deployments. URLs with user info or fragments are
 rejected; query parameters are allowed for signed URLs and remain wrapped by
 `SecretString` in configuration debug output. Do not put destination
 credentials in the URL path. Prefer HTTPS for remote services.
+
+During CLI, TUI, or Supervisor monitoring, an incomplete or unsafe
+destination is skipped with a warning that names the channel. Other
+destinations and polling continue. Explicit configuration validation and
+setup saves still require complete, valid settings for each enabled channel.
 
 The Telegram bot token and channel endpoints are secrets. `ReqwestAlertSender`
 uses a 10-second request timeout, disables redirects, does not log response
@@ -56,11 +62,16 @@ pass it to `AlertManager::with_sender`.
   failed destination appears in `AlertReport.deliveries`; later destinations
   still run.
 - A device observed at or below threshold is considered in a low-battery
-  episode. The first subsequent sample above threshold creates one recovery
-  notification. This recovery notice extends upstream, which currently has no
-  recovery event. The low episode is held in memory and is not persisted.
-- The warning text matches upstream. Missing voltage or remaining-time values
-  are shown as `unknown`; remaining time is formatted as hours and minutes.
+  episode. Upstream sends no notification when that episode clears, so
+  `recovery_notifications` defaults to `false`. Setting it to `true` enables
+  the Rust-only one-time recovery notice. The low episode is held in memory
+  and is not persisted.
+- Managed notifications default missing remaining time to zero, preserve signed
+  minutes, and use `-1` for Wi-Fi or BLE readings of five minutes or less above
+  50% battery, matching upstream. The message uses floor-divided hours and
+  minutes, and the webhook receives the signed integer. Malformed estimates
+  appear as `unknown` and webhook `null`. Explicit embedding calls also use
+  `unknown` for an absent estimate.
 - Webhook POST JSON retains the upstream fields
   `battery_percent`, `voltage`, `remain_minutes`, `device_key`, and `message`.
   ntfy receives the plain message with a battery title. Telegram receives the
@@ -119,5 +130,6 @@ fn make_alert_manager(config: &AppConfig) -> unofficial_pecron_api_rs::Result<Al
   `test_failed_delivery_still_starts_cooldown_and_suppresses_repeat`.
 
 The Rust suite uses an injected sender and inspects request construction without
-outbound network access. It adds the recovery-event behavior and checks that
-invalid destinations and delivery errors do not reveal URL credentials.
+outbound network access. It checks the silent default recovery behavior and the
+explicit recovery extension; invalid destinations and delivery errors do not
+reveal URL credentials.

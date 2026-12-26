@@ -13,6 +13,33 @@ configuration:
   poll_interval:
     name: Poll interval
     description: Cloud transports enforce a 63 second minimum.
+  cloud_retry_interval:
+    name: Cloud recovery interval
+    description: Seconds between cloud login retries after automatic local fallback. Zero uses the poll interval.
+  mqtt_reconnect_interval:
+    name: Pecron MQTT broker rejection interval
+    description: Minimum seconds between connection attempts after the Pecron broker rejects a login. Zero uses the regular reconnect backoff.
+  rules_json:
+    name: Automation rules (JSON)
+    description: Optional array of rule definitions. Telemetry rules run on usable observations; init rules run once before the first poll.
+  restore_outputs_after_shutdown:
+    name: Restore AC and DC after low-battery shutdown
+    fields:
+      enabled:
+        name: Enable automatic output restore
+        description: Uses Pecron cloud MQTT online events and can turn outputs on after recovery.
+      shutdown_threshold_pct:
+        name: Shutdown battery threshold (%)
+      shutdown_threshold_voltage:
+        name: Shutdown voltage threshold (V)
+      minimum_offline_seconds:
+        name: Minimum offline duration (seconds)
+      retry_interval_seconds:
+        name: Retry interval (seconds)
+      retry_timeout_seconds:
+        name: Retry timeout (seconds)
+      snapshot_max_age_seconds:
+        name: Maximum snapshot age (seconds)
   devices:
     name: Pecron stations
     fields:
@@ -56,10 +83,15 @@ configuration:
         name: MQTT username
       mqtt_password:
         name: MQTT password
+      retry_interval:
+        name: Home Assistant MQTT retry interval (seconds)
+        description: Initial connection retry interval and maximum reconnect delay after a connection has been established.
       discovery_prefix:
         name: Discovery prefix
       clear_discovery_on_startup:
         name: Clear owned stale discovery topics
+      stale_after_seconds:
+        name: Device unavailable timeout
       energy_sensors:
         name: Enable energy totals
       energy_max_gap_seconds:
@@ -71,6 +103,8 @@ configuration:
         name: Low-battery threshold
       cooldown_minutes:
         name: Per-station cooldown
+      recovery_notifications:
+        name: Enable battery recovery notifications (optional extension)
       telegram:
         name: Telegram
         fields:

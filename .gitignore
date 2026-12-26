@@ -1,3 +1,8 @@
 .codex/
 .guardrails/
 /target/
+/config.local.yaml
+/tests/hardware/*.json
+/tests/hardware/**/*.json
+!/tests/hardware/hardware-devices.example.json
+pecron-hardware-devices.json

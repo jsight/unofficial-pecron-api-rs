@@ -1,15 +1,15 @@
 //! Bounded, model-aware cloud reporting warm-up for MQTT monitoring.
 //!
 //! This is an explicit monitor policy. It writes only the TSL-gated cloud
-//! `high_frequency_reporting` property, never routes through Wi-Fi/BLE/MQTT
-//! controls, and schedules a value-zero cleanup even if the owning future is
-//! cancelled or dropped.
+//! `high_frequency_reporting` property, uses REST first with typed cloud-MQTT
+//! fallback when configured, and schedules a value-zero cleanup even if the
+//! owning future is cancelled or dropped.
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use tokio::{
-    sync::{Mutex, oneshot},
+    sync::{Mutex, oneshot, watch},
     task::JoinHandle,
     time::{Instant, sleep, timeout},
 };
@@ -80,30 +80,62 @@ pub trait HighFrequencyReportingControl: Send + Sync {
     async fn set_reporting(&self, device: &Device, value: i64) -> Result<bool>;
 }
 
-/// Cloud REST implementation that requires a writable TSL property before
-/// sending any cadence command.
+/// Cloud implementation that requires a writable TSL property before sending
+/// a cadence command, preferring REST and optionally falling back to typed MQTT.
 pub struct CloudHighFrequencyReportingControl {
     client: Arc<Mutex<CloudClient>>,
-    properties: Mutex<HashMap<String, Option<TslProperty>>>,
+    properties: Mutex<HashMap<String, Option<ReportingProperty>>>,
+    #[cfg(feature = "cloud-mqtt")]
+    mqtt_session: Option<crate::CloudMqttControlSession>,
 }
+
+type ReportingProperty = (TslProperty, Option<u16>);
 
 impl CloudHighFrequencyReportingControl {
     pub fn new(client: Arc<Mutex<CloudClient>>) -> Self {
         Self {
             client,
             properties: Mutex::new(HashMap::new()),
+            #[cfg(feature = "cloud-mqtt")]
+            mqtt_session: None,
         }
     }
 
-    async fn writable_property(&self, device: &Device) -> Result<Option<TslProperty>> {
-        let key = device.product_key.to_ascii_lowercase();
+    /// Enable the same REST-first, typed MQTT fallback used by ordinary
+    /// non-boolean controls. Warm-up calls this with the managed monitor's
+    /// replaceable MQTT session so recovery and shutdown remain consistent.
+    #[cfg(feature = "cloud-mqtt")]
+    pub fn with_mqtt_session(mut self, session: crate::CloudMqttControlSession) -> Self {
+        self.mqtt_session = Some(session);
+        self
+    }
+
+    async fn writable_property(
+        &self,
+        device: &Device,
+    ) -> Result<Option<(TslProperty, Option<u16>)>> {
+        let key = device.product_key.clone();
         if let Some(property) = self.properties.lock().await.get(&key).cloned() {
             return Ok(property);
         }
-        let properties = self.client.lock().await.get_product_tsl(device).await?;
+        let catalog = self
+            .client
+            .lock()
+            .await
+            .get_product_tsl_catalog(device)
+            .await?;
+        if !catalog.is_complete() {
+            return Ok(None);
+        }
+        let properties = catalog.into_properties();
+        let mqtt_datapoints = crate::controls::control_datapoints_for_tsl(&properties, None)?;
         let property = properties
             .into_iter()
             .find(|property| property.code == "high_frequency_reporting" && property.writable);
+        let property = property.map(|property| {
+            let datapoint_id = mqtt_datapoints.get(&property.code).copied();
+            (property, datapoint_id)
+        });
         self.properties.lock().await.insert(key, property.clone());
         Ok(property)
     }
@@ -112,9 +144,30 @@ impl CloudHighFrequencyReportingControl {
 #[async_trait]
 impl HighFrequencyReportingControl for CloudHighFrequencyReportingControl {
     async fn set_reporting(&self, device: &Device, value: i64) -> Result<bool> {
-        let Some(property) = self.writable_property(device).await? else {
+        let Some((property, mqtt_datapoint)) = self.writable_property(device).await? else {
             return Ok(false);
         };
+
+        #[cfg(feature = "cloud-mqtt")]
+        if let (Some(session), Some(datapoint_id)) = (self.mqtt_session.as_ref(), mqtt_datapoint) {
+            let rest = Arc::new(crate::CloudRestControlBackend::new_shared(
+                self.client.clone(),
+            ));
+            let mqtt = Arc::new(crate::CloudMqttControlBackend::new_for_device_session(
+                session.clone(),
+                device,
+                HashMap::from([(property.code.clone(), datapoint_id)]),
+            )?);
+            let router = crate::ControlRouter::new(vec![rest, mqtt]);
+            return router
+                .set(device, &property, PropertyValue::Integer(value), false)
+                .await
+                .map(|_| true);
+        }
+
+        #[cfg(not(feature = "cloud-mqtt"))]
+        let _ = mqtt_datapoint;
+
         let result = self
             .client
             .lock()
@@ -133,6 +186,43 @@ pub struct HighFrequencyWarmupSession {
     deadline: Option<Instant>,
     cleanup_signal: Option<oneshot::Sender<()>>,
     cleanup_task: Option<JoinHandle<(usize, usize)>>,
+    renewal_requested: Option<watch::Receiver<bool>>,
+}
+
+/// The renewal worker's handle for requesting an early reporting reset.
+pub struct WarmupRenewal {
+    request: watch::Sender<bool>,
+    finished: oneshot::Receiver<()>,
+}
+
+/// Owned by the warm-up through its last reset attempt.
+pub struct WarmupRenewalLease {
+    request: watch::Receiver<bool>,
+    _finished: oneshot::Sender<()>,
+}
+
+impl WarmupRenewal {
+    /// Pair a renewal worker with the work that must drain before it suspends
+    /// either cloud transport. Drop the lease if warm-up does not start.
+    pub fn coordinate() -> (Self, WarmupRenewalLease) {
+        let (request, requested) = watch::channel(false);
+        let (finished, completion) = oneshot::channel();
+        (
+            Self {
+                request,
+                finished: completion,
+            },
+            WarmupRenewalLease {
+                request: requested,
+                _finished: finished,
+            },
+        )
+    }
+
+    pub(crate) async fn finish_warmup(self) {
+        self.request.send_replace(true);
+        let _ = self.finished.await;
+    }
 }
 
 impl HighFrequencyWarmupSession {
@@ -143,6 +233,29 @@ impl HighFrequencyWarmupSession {
         policy: HighFrequencyWarmupPolicy,
         targets: impl IntoIterator<Item = HighFrequencyWarmupTarget>,
         control: Arc<dyn HighFrequencyReportingControl>,
+    ) -> Result<Self> {
+        Self::start_interruptible(policy, targets, control, None).await
+    }
+
+    /// Start with a host shutdown signal so a cancelled enable still schedules
+    /// a reset. Call [`Self::finish`] before tearing down cloud transports.
+    pub async fn start_interruptible(
+        policy: HighFrequencyWarmupPolicy,
+        targets: impl IntoIterator<Item = HighFrequencyWarmupTarget>,
+        control: Arc<dyn HighFrequencyReportingControl>,
+        stop: Option<watch::Receiver<bool>>,
+    ) -> Result<Self> {
+        Self::start_coordinated(policy, targets, control, stop, None).await
+    }
+
+    /// Keep the current cloud routes usable until this warm-up's reset exits.
+    /// The host must finish the session when renewal is requested.
+    pub async fn start_coordinated(
+        policy: HighFrequencyWarmupPolicy,
+        targets: impl IntoIterator<Item = HighFrequencyWarmupTarget>,
+        control: Arc<dyn HighFrequencyReportingControl>,
+        mut stop: Option<watch::Receiver<bool>>,
+        renewal: Option<WarmupRenewalLease>,
     ) -> Result<Self> {
         if policy.duration > MAX_WARMUP || policy.stagger > MAX_STAGGER {
             return Err(PecronError::InvalidInput(
@@ -167,6 +280,7 @@ impl HighFrequencyWarmupSession {
                 deadline: None,
                 cleanup_signal: None,
                 cleanup_task: None,
+                renewal_requested: None,
             });
         }
 
@@ -174,8 +288,10 @@ impl HighFrequencyWarmupSession {
         let cleanup_targets = attempted.clone();
         let cleanup_control = control.clone();
         let cleanup_stagger = policy.stagger;
+        let mut renewal_requested = renewal.as_ref().map(|lease| lease.request.clone());
         let (cleanup_signal, cleanup_receiver) = oneshot::channel();
         let cleanup_task = tokio::spawn(async move {
+            let _renewal = renewal;
             if cleanup_receiver.await.is_err() {
                 // Dropping the session cancels the sender; that is the cleanup
                 // signal for early return or task cancellation.
@@ -198,15 +314,34 @@ impl HighFrequencyWarmupSession {
         });
 
         for (index, device) in eligible.iter().enumerate() {
+            if stop.as_ref().is_some_and(|stop| *stop.borrow())
+                || renewal_requested
+                    .as_ref()
+                    .is_some_and(|request| *request.borrow())
+            {
+                break;
+            }
             // Track before the request so cancellation with an uncertain HTTP
             // result still schedules a value-zero restore.
             attempted.lock().await.push(device.clone());
-            match timeout(MAX_WRITE_TIME, control.set_reporting(device, 3)).await {
+            let result = tokio::select! {
+                biased;
+                _ = wait_for_warmup_stop(&mut stop) => break,
+                // Renewal waits for an enable that already started. Let it
+                // settle before sending a reset on the same credentials.
+                result = timeout(MAX_WRITE_TIME, control.set_reporting(device, 3)) => result,
+            };
+            match result {
                 Ok(Ok(true)) => report.enabled_devices += 1,
                 Ok(Ok(false)) | Ok(Err(_)) | Err(_) => report.enable_failures += 1,
             }
             if !policy.stagger.is_zero() && index + 1 < eligible.len() {
-                sleep(policy.stagger).await;
+                tokio::select! {
+                    biased;
+                    _ = wait_for_warmup_stop(&mut stop) => break,
+                    _ = wait_for_warmup_stop(&mut renewal_requested) => break,
+                    _ = sleep(policy.stagger) => {}
+                }
             }
         }
 
@@ -215,7 +350,13 @@ impl HighFrequencyWarmupSession {
             deadline: Some(Instant::now() + policy.duration),
             cleanup_signal: Some(cleanup_signal),
             cleanup_task: Some(cleanup_task),
+            renewal_requested,
         })
+    }
+
+    /// Wait until the renewal worker requests an early reset.
+    pub async fn renewal_requested(&mut self) {
+        wait_for_warmup_stop(&mut self.renewal_requested).await;
     }
 
     /// Deadline after which the caller should restore the normal cadence.
@@ -244,6 +385,14 @@ impl HighFrequencyWarmupSession {
             }
         }
         self.report.clone()
+    }
+}
+
+async fn wait_for_warmup_stop(stop: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    if let Some(stop) = stop {
+        let _ = stop.wait_for(|stop| *stop).await;
+    } else {
+        std::future::pending::<()>().await;
     }
 }
 

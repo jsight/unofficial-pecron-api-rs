@@ -30,6 +30,8 @@ jobs:
         run: scripts/test-cli-package.sh
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Check hardware-test opt-in boundaries
+        run: python3 scripts/check-hardware-test-boundaries.py
       - name: Check library without optional features
         run: cargo check --locked --no-default-features --lib
       - name: Check all examples and targets
@@ -41,7 +43,7 @@ jobs:
       - name: Build crate documentation
         run: cargo doc --locked --all-features --no-deps
       - name: Validate crate package contents
-        run: cargo package --locked --no-verify
+        run: sh scripts/test-crate-package.sh
 
   msrv:
     name: Minimum supported Rust 1.85
@@ -114,6 +116,14 @@ jobs:
               echo "::error title=Failed Rust test::$test_name :: $failure_detail"
             done <<< "$failed_tests"
           fi
+
+  standalone-container:
+    name: Standalone CLI container and Compose smoke test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check the standalone CLI image and Compose deployment
+        run: sh scripts/test-standalone-container.sh
 
   home-assistant-addon:
     name: Home Assistant add-on image (${{ matrix.arch }})

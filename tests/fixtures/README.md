@@ -4,16 +4,23 @@ These checked-in fixtures are synthetic contract samples, not device captures.
 Their shape is based on upstream `pecron-monitor` `tests/conftest.py`,
 `tests/unit/test_local_protocol.py`, and `tests/unit/test_local_transport_wire.py`.
 They contain no account credentials, auth keys, local IP addresses, or tokens.
-The TTLV frames are unstuffed synthetic golden vectors from upstream
-`tests/unit/test_protocol.py`; actual local TCP/BLE frames apply the tested
-AA/55 stuffing rules.
+The `ttlv_packets/*_synthetic.hex` frames are synthetic golden vectors based on
+upstream `tests/unit/test_protocol.py`; actual local TCP/BLE frames apply the
+tested AA/55 stuffing rules. The optional upstream-compatible real capture path
+`ttlv_packets/status_request.hex` is intentionally absent until a sanitized
+device capture is supplied. The contract prints a visible skip and does not
+claim real-capture parity while it is absent.
 
-`ha_discovery/catalog.json` is a sanitized topic and payload catalog captured
-from the upstream `pecron-monitor` fixture builder and discovery contract
-tests (`tests/fixtures/ha_discovery/catalog.json`,
-`tests/unit/test_ha_discovery_catalog.py`). It includes all-capability and
-minimal device catalogs plus stale retained topics. Device keys are fixture
-placeholders; broker credentials and live device data are absent.
+The Rust MQTT real-capture registry is also intentionally empty. The contract
+reports missing model/sensor coverage for E1500LFP, E300LFP, E3800LFP, and
+WB12200. Synthetic parser fixtures do not count as real hardware coverage.
+
+`ha_discovery/catalog.json` matches the upstream `pecron-monitor` golden at
+`284af0534d995bf67d5ece53ca7f203c9d7495e4`. It covers the all-capability and
+minimal catalogs, stale retained topics, nine deferred port entities and
+20 deferred pack entities in `tests/unit/test_ha_discovery_catalog.py`.
+The Rust bypass-positive case supplies the optional TSL property in its own
+test. The topics and metadata use synthetic device identifiers.
 
 `ha_discovery/state_full.json` preserves the synthetic comprehensive and
 partial state inputs plus normalized outputs from upstream

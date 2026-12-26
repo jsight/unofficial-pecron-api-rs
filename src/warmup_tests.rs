@@ -1,9 +1,12 @@
 use std::sync::Arc;
 
+#[cfg(feature = "cloud-mqtt")]
+use std::collections::VecDeque;
+
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
-    sync::{Notify, mpsc},
+    sync::{Mutex, Notify, mpsc},
     task::JoinHandle,
 };
 use url::Url;
@@ -16,6 +19,62 @@ use crate::{
         high_frequency_reporting_effective,
     },
 };
+
+#[cfg(feature = "cloud-mqtt")]
+type WarmupMqttPublishes = Arc<Mutex<Vec<(String, Vec<u8>, u8)>>>;
+
+#[cfg(feature = "cloud-mqtt")]
+#[derive(Clone)]
+struct WarmupMqttConnector {
+    published: WarmupMqttPublishes,
+}
+
+#[cfg(feature = "cloud-mqtt")]
+#[async_trait::async_trait]
+impl crate::MqttConnector for WarmupMqttConnector {
+    async fn connect(
+        &self,
+        _config: &crate::CloudMqttConfig,
+    ) -> Result<Box<dyn crate::MqttConnection>> {
+        Ok(Box::new(WarmupMqttConnection {
+            events: VecDeque::from([crate::MqttConnectionEvent::Connected]),
+            published: self.published.clone(),
+        }))
+    }
+}
+
+#[cfg(feature = "cloud-mqtt")]
+struct WarmupMqttConnection {
+    events: VecDeque<crate::MqttConnectionEvent>,
+    published: WarmupMqttPublishes,
+}
+
+#[cfg(feature = "cloud-mqtt")]
+#[async_trait::async_trait]
+impl crate::MqttConnection for WarmupMqttConnection {
+    async fn next_event(&mut self) -> Result<crate::MqttConnectionEvent> {
+        match self.events.pop_front() {
+            Some(event) => Ok(event),
+            None => std::future::pending().await,
+        }
+    }
+
+    async fn subscribe(&mut self, _topic: &str, _qos: u8) -> Result<()> {
+        Ok(())
+    }
+
+    async fn publish(&mut self, topic: &str, payload: Vec<u8>, qos: u8) -> Result<()> {
+        self.published
+            .lock()
+            .await
+            .push((topic.to_owned(), payload, qos));
+        Ok(())
+    }
+
+    async fn disconnect(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
 
 struct RecordingControl {
     calls: mpsc::UnboundedSender<i64>,
@@ -204,6 +263,50 @@ async fn high_frequency_reporting_restores_after_rejected_enable_attempt() {
     assert_eq!(report.restored_devices, 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn reporting_reset_survives_token_renewal_with_bounded_reset() {
+    use std::time::Duration;
+
+    struct StalledReset(mpsc::UnboundedSender<i64>);
+
+    #[async_trait::async_trait]
+    impl HighFrequencyReportingControl for StalledReset {
+        async fn set_reporting(&self, _: &Device, value: i64) -> Result<bool> {
+            self.0.send(value).unwrap();
+            if value == 0 {
+                std::future::pending().await
+            } else {
+                Ok(true)
+            }
+        }
+    }
+
+    let (calls, mut observed) = mpsc::unbounded_channel();
+    let (renewal, lease) = super::WarmupRenewal::coordinate();
+    let mut session = HighFrequencyWarmupSession::start_coordinated(
+        policy(Duration::from_secs(60)),
+        [target("E1500", Some(true))],
+        Arc::new(StalledReset(calls)),
+        None,
+        Some(lease),
+    )
+    .await
+    .unwrap();
+    assert_eq!(observed.recv().await, Some(3));
+    let allowed = tokio::spawn(renewal.finish_warmup());
+    session.renewal_requested().await;
+    let reset = tokio::spawn(session.finish());
+    assert_eq!(observed.recv().await, Some(0));
+    tokio::time::advance(Duration::from_secs(9)).await;
+    assert!(!allowed.is_finished());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let report = reset.await.unwrap();
+    allowed.await.unwrap();
+    assert_eq!(report.restored_devices, 0);
+    assert_eq!(report.restore_failures, 1);
+    assert!(observed.try_recv().is_err());
+}
+
 #[tokio::test]
 async fn high_frequency_reporting_drop_schedules_restore_after_cancelled_enable() {
     let (calls, mut receiver) = mpsc::unbounded_channel();
@@ -326,4 +429,163 @@ async fn cloud_high_frequency_reporting_checks_tsl_and_uses_only_cloud_rest() {
     let property_list: serde_json::Value =
         serde_json::from_str(body["data"].as_str().unwrap()).unwrap();
     assert_eq!(property_list[0]["high_frequency_reporting"], 3);
+}
+
+#[cfg(feature = "cloud-mqtt")]
+#[tokio::test]
+// The production cloud warm-up control routes `router.set(..., verify=false)`;
+// the request count below pins the absence of a property readback.
+// Source contract: constants.py::MODEL_BEHAVIOR and upstream
+// test_model_behavior.py::TestModelBehavior::{test_enable_sends_for_e3800,
+// test_disable_sends_for_e3800,test_mixed_fleet_sends_only_for_effective_models}.
+async fn model_catalog_e3800_warmup_mixed_fleet_uses_mqtt_without_readback() {
+    let (endpoint, server) = api_server_sequence(vec![
+        r#"{"code":200,"data":{"properties":[{"code":"high_frequency_reporting","id":100,"dataType":"INT","subType":"RW"}]}}"#,
+        r#"{"code":500,"msg":"REST declined enable"}"#,
+        r#"{"code":500,"msg":"REST declined restore"}"#,
+    ])
+    .await;
+    let client = Arc::new(tokio::sync::Mutex::new(authenticated_test_client(endpoint)));
+    let published = Arc::new(Mutex::new(Vec::new()));
+    let connector = Arc::new(WarmupMqttConnector {
+        published: published.clone(),
+    });
+    let config = crate::CloudMqttConfig::new(
+        Region::US,
+        "synthetic-user",
+        "synthetic-token",
+        [crate::MqttDevice::new("pk", "dk").unwrap()],
+    )
+    .unwrap();
+    let (mqtt, handle) = crate::CloudMqttSession::with_connector(config, connector);
+    let mut events = handle.subscribe();
+    let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+    let runner = tokio::spawn(mqtt.run(shutdown_rx));
+    assert_eq!(
+        events.recv().await.unwrap(),
+        crate::CloudMqttEvent::Connected
+    );
+
+    let device = Device {
+        product_key: "pk".into(),
+        device_key: "dk".into(),
+        ..Device::default()
+    };
+    let ineffective_device = Device {
+        product_key: "pk-ineffective".into(),
+        device_key: "dk-ineffective".into(),
+        ..Device::default()
+    };
+    let control = Arc::new(
+        CloudHighFrequencyReportingControl::new(client)
+            .with_mqtt_session(crate::CloudMqttControlSession::new(Some(handle))),
+    );
+    let session = HighFrequencyWarmupSession::start(
+        policy(std::time::Duration::from_secs(60)),
+        [
+            HighFrequencyWarmupTarget {
+                device: ineffective_device,
+                model: "E3600".into(),
+                online: Some(true),
+            },
+            HighFrequencyWarmupTarget {
+                device,
+                model: "E3800LFP".into(),
+                online: Some(true),
+            },
+        ],
+        control,
+    )
+    .await
+    .unwrap();
+    let report = session.finish().await;
+    assert_eq!(report.enabled_devices, 1);
+    assert_eq!(report.skipped_ineffective_model, 1);
+    assert_eq!(report.enable_failures, 0);
+    assert_eq!(report.restored_devices, 1);
+    assert_eq!(report.restore_failures, 0);
+
+    let requests = server.await.unwrap();
+    assert_eq!(
+        requests.len(),
+        3,
+        "E3800 TSL lookup, REST enable and REST restore; no verification readback"
+    );
+    let write_paths = requests
+        .iter()
+        .skip(1)
+        .map(|request| String::from_utf8_lossy(request).to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    assert!(
+        write_paths.iter().all(|request| {
+            request.starts_with("post /v2/binding/enduserapi/batchcontroldevice")
+        })
+    );
+
+    let published = published.lock().await;
+    assert_eq!(published.len(), 2);
+    assert_eq!(published[0].0, "q/1/d/qdpkdk/bus");
+    assert_eq!(published[0].2, 1);
+    assert_eq!(published[1].0, "q/1/d/qdpkdk/bus");
+    assert_eq!(published[1].2, 1);
+    for (index, expected) in [[0x03, 0x22, 0x03], [0x03, 0x22, 0x00]]
+        .into_iter()
+        .enumerate()
+    {
+        let packet = crate::protocol::parse_unstuffed_packet(&published[index].1).unwrap();
+        assert_eq!(packet.command, 0x0013);
+        assert_eq!(packet.payload, expected);
+    }
+    drop(published);
+    let _ = shutdown.send(true);
+    runner.await.unwrap().unwrap();
+}
+
+#[cfg(feature = "cloud-mqtt")]
+#[tokio::test]
+async fn cloud_high_frequency_reporting_rejects_ambiguous_tsl_datapoint_ids() {
+    let (endpoint, server) = api_server_sequence(vec![
+        r#"{"code":200,"data":{"properties":[{"code":"high_frequency_reporting","id":100,"dataType":"INT","subType":"RW"},{"code":"read_only_collision","id":100,"dataType":"INT","subType":"R"}]}}"#,
+        r#"{"code":500,"msg":"REST declined"}"#,
+    ])
+    .await;
+    let client = Arc::new(tokio::sync::Mutex::new(authenticated_test_client(endpoint)));
+    let published = Arc::new(Mutex::new(Vec::new()));
+    let connector = Arc::new(WarmupMqttConnector {
+        published: published.clone(),
+    });
+    let config = crate::CloudMqttConfig::new(
+        Region::US,
+        "synthetic-user",
+        "synthetic-token",
+        [crate::MqttDevice::new("pk", "dk").unwrap()],
+    )
+    .unwrap();
+    let (mqtt, handle) = crate::CloudMqttSession::with_connector(config, connector);
+    let mut events = handle.subscribe();
+    let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+    let runner = tokio::spawn(mqtt.run(shutdown_rx));
+    assert_eq!(
+        events.recv().await.unwrap(),
+        crate::CloudMqttEvent::Connected
+    );
+
+    let device = Device {
+        product_key: "pk".into(),
+        device_key: "dk".into(),
+        ..Device::default()
+    };
+    let control = CloudHighFrequencyReportingControl::new(client)
+        .with_mqtt_session(crate::CloudMqttControlSession::new(Some(handle)));
+    assert!(!control.set_reporting(&device, 3).await.unwrap());
+    assert!(published.lock().await.is_empty());
+    assert_eq!(
+        server.await.unwrap().len(),
+        2,
+        "TSL lookup and REST attempt"
+    );
+
+    drop(control);
+    let _ = shutdown.send(true);
+    runner.await.unwrap().unwrap();
 }

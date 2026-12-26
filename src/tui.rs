@@ -4,10 +4,13 @@
 //! rendering are deterministic for a supplied snapshot and clock value, so
 //! the UI can be tested without a terminal or device.
 
-use std::{future::Future, io, io::IsTerminal, time::Duration};
+use std::{
+    borrow::Cow, collections::HashSet, future::Future, io, io::IsTerminal, net::IpAddr,
+    time::Duration,
+};
 
 use crossterm::{
-    event::{Event, EventStream, KeyCode, KeyEventKind},
+    event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -63,7 +66,12 @@ pub struct TuiState {
     refresh_interval: Duration,
     low_battery_threshold: u8,
     raw_scroll: u16,
+    diagnostics_scroll: u16,
     status_message: String,
+    cloud_4007_guidance: Option<String>,
+    cloud_4026_warning: Option<String>,
+    cloud_4026_warning_count: u64,
+    cloud_4026_remediation: Option<String>,
 }
 
 impl TuiState {
@@ -79,7 +87,12 @@ impl TuiState {
             refresh_interval,
             low_battery_threshold,
             raw_scroll: 0,
+            diagnostics_scroll: 0,
             status_message: "Waiting for the first status snapshot".into(),
+            cloud_4007_guidance: None,
+            cloud_4026_warning: None,
+            cloud_4026_warning_count: 0,
+            cloud_4026_remediation: None,
         }
     }
 
@@ -133,21 +146,25 @@ impl TuiState {
             KeyCode::Char('1') => {
                 self.view = View::Dashboard;
                 self.raw_scroll = 0;
+                self.diagnostics_scroll = 0;
                 TuiAction::Continue
             }
             KeyCode::Char('2') => {
                 self.view = View::Details;
                 self.raw_scroll = 0;
+                self.diagnostics_scroll = 0;
                 TuiAction::Continue
             }
             KeyCode::Char('3') => {
                 self.view = View::Diagnostics;
                 self.raw_scroll = 0;
+                self.diagnostics_scroll = 0;
                 TuiAction::Continue
             }
             KeyCode::Char('4') => {
                 self.view = View::Raw;
                 self.raw_scroll = 0;
+                self.diagnostics_scroll = 0;
                 TuiAction::Continue
             }
             KeyCode::Tab => {
@@ -157,6 +174,7 @@ impl TuiState {
                     View::Diagnostics | View::Raw => View::Dashboard,
                 };
                 self.raw_scroll = 0;
+                self.diagnostics_scroll = 0;
                 TuiAction::Continue
             }
             KeyCode::PageDown | KeyCode::Char(' ') if self.view == View::Raw => {
@@ -165,6 +183,14 @@ impl TuiState {
             }
             KeyCode::PageUp | KeyCode::Backspace if self.view == View::Raw => {
                 self.raw_scroll = self.raw_scroll.saturating_sub(10);
+                TuiAction::Continue
+            }
+            KeyCode::PageDown | KeyCode::Char(' ') if self.view == View::Diagnostics => {
+                self.diagnostics_scroll = self.diagnostics_scroll.saturating_add(6);
+                TuiAction::Continue
+            }
+            KeyCode::PageUp | KeyCode::Backspace if self.view == View::Diagnostics => {
+                self.diagnostics_scroll = self.diagnostics_scroll.saturating_sub(6);
                 TuiAction::Continue
             }
             KeyCode::Char('p') => {
@@ -193,6 +219,35 @@ impl TuiState {
 
     fn set_alert_notice(&mut self, notice: String) {
         self.status_message = format!("Alert: {notice}");
+    }
+
+    fn set_cloud_notice(&mut self, notice: String) {
+        self.status_message = "New Pecron cloud guidance; open Connection diagnostics".into();
+        if notice.starts_with("Pecron cloud reported system code 4007 ") {
+            self.cloud_4007_guidance.get_or_insert(notice);
+        } else if notice.starts_with("Pecron cloud system code 4026 ") {
+            self.cloud_4026_warning_count = self.cloud_4026_warning_count.saturating_add(1);
+            self.cloud_4026_warning = Some(notice);
+        } else if notice.starts_with("Current poll interval") && notice.contains("raise it") {
+            self.cloud_4026_remediation.get_or_insert(notice);
+        }
+    }
+
+    fn cloud_guidance_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(guidance) = &self.cloud_4007_guidance {
+            lines.push(format!("Code 4007 guidance: {guidance}"));
+        }
+        if let Some(warning) = &self.cloud_4026_warning {
+            lines.push(format!(
+                "Code 4026 warning ({} occurrence(s)): {warning}",
+                self.cloud_4026_warning_count
+            ));
+        }
+        if let Some(remediation) = &self.cloud_4026_remediation {
+            lines.push(format!("Quota remediation: {remediation}"));
+        }
+        lines
     }
 
     fn selected(&self) -> Option<(&MonitorSnapshot, &DeviceStatus)> {
@@ -535,9 +590,7 @@ impl TuiState {
                 Span::styled("Status  ", bold()),
                 Span::raw(
                     status
-                        .telemetry
-                        .as_ref()
-                        .and_then(|telemetry| telemetry.resolved_device_status())
+                        .operation_status()
                         .unwrap_or_else(|| quality_label(status.quality).into()),
                 ),
             ]),
@@ -701,6 +754,11 @@ impl TuiState {
                 lines.push(Line::from(format!("Sanitized Pecron system code: {code}")));
             }
         }
+        let cloud_guidance = self.cloud_guidance_lines();
+        if !cloud_guidance.is_empty() {
+            lines.push(Line::from("Sanitized Pecron cloud guidance:"));
+            lines.extend(cloud_guidance.into_iter().map(Line::from));
+        }
         if status.source_outcomes.is_empty() {
             lines.push(Line::from("  No source attempts have completed."));
         }
@@ -722,6 +780,7 @@ impl TuiState {
                         .title(" Connection diagnostics ")
                         .borders(Borders::ALL),
                 )
+                .scroll((self.diagnostics_scroll, 0))
                 .wrap(Wrap { trim: true }),
             area,
         );
@@ -753,9 +812,20 @@ impl TuiState {
     }
 
     fn render_empty_view(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+        let mut lines = vec![Line::from("Waiting for the first status snapshot…")];
+        let cloud_guidance = self.cloud_guidance_lines();
+        if !cloud_guidance.is_empty() {
+            lines.push(Line::from("Sanitized Pecron cloud guidance:"));
+            lines.extend(cloud_guidance.into_iter().map(Line::from));
+            lines.push(Line::from(
+                "Press 3 for connection diagnostics; PageUp/PageDown scroll.",
+            ));
+        }
         frame.render_widget(
-            Paragraph::new("Waiting for the first status snapshot…")
-                .alignment(Alignment::Center)
+            Paragraph::new(lines)
+                .alignment(Alignment::Left)
+                .scroll((self.diagnostics_scroll, 0))
+                .wrap(Wrap { trim: true })
                 .block(Block::default().title(" Pecron ").borders(Borders::ALL)),
             area,
         );
@@ -819,9 +889,22 @@ impl TuiState {
         } else {
             centered_rect(70, 72, area)
         };
-        frame.render_widget(Clear, popup);
-        frame.render_widget(
-            Paragraph::new(vec![
+        let lines = if area.width < 72 {
+            vec![
+                Line::from(Span::styled("Keyboard guide", bold())),
+                Line::from(""),
+                Line::from("↑/↓ or j/k  Select device"),
+                Line::from("1–4          Change view"),
+                Line::from("Tab          Cycle views"),
+                Line::from("p            Pause/resume polling"),
+                Line::from("r            Poll now"),
+                Line::from("s            Reconfigure setup"),
+                Line::from("q or Esc     Exit dashboard"),
+                Line::from("? or Esc     Close this guide"),
+                Line::from("Read-only; use `pecron set` for controls."),
+            ]
+        } else {
+            vec![
                 Line::from(Span::styled("Keyboard guide", bold())),
                 Line::from(""),
                 Line::from("↑ / ↓ or j / k   Select a device"),
@@ -829,6 +912,7 @@ impl TuiState {
                 Line::from("2                Full device details"),
                 Line::from("3                Source and freshness diagnostics"),
                 Line::from("4                Scrollable raw telemetry"),
+                Line::from("PageUp/PageDown  Scroll diagnostics or raw telemetry"),
                 Line::from("Tab              Cycle through dashboard views"),
                 Line::from("p                Pause or resume monitor polling"),
                 Line::from("r                Poll now and retry configured sources"),
@@ -837,14 +921,18 @@ impl TuiState {
                 Line::from(""),
                 Line::from("This view is read-only. Use `pecron set` for explicit controls."),
                 Line::from("Press ? or Esc to close this guide."),
-            ])
-            .block(
-                Block::default()
-                    .title(" Help ")
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Cyan)),
-            )
-            .wrap(Wrap { trim: true }),
+            ]
+        };
+        frame.render_widget(Clear, popup);
+        frame.render_widget(
+            Paragraph::new(lines)
+                .block(
+                    Block::default()
+                        .title(" Help ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(Color::Cyan)),
+                )
+                .wrap(Wrap { trim: true }),
             popup,
         );
     }
@@ -883,6 +971,7 @@ impl TuiState {
 pub(crate) async fn run_terminal(
     mut snapshots: mpsc::Receiver<MonitorSnapshot>,
     mut notices: mpsc::Receiver<String>,
+    mut cloud_notices: mpsc::UnboundedReceiver<String>,
     controls: mpsc::Sender<MonitorControl>,
     refresh_interval: Duration,
     low_battery_threshold: u8,
@@ -903,6 +992,7 @@ pub(crate) async fn run_terminal(
     let mut state = TuiState::new(refresh_interval, low_battery_threshold);
     let mut clock_tick = tokio::time::interval(Duration::from_secs(1));
     let mut notices_open = true;
+    let mut cloud_notices_open = true;
     let mut exit = TuiExit::Quit;
 
     loop {
@@ -917,6 +1007,10 @@ pub(crate) async fn run_terminal(
             notice = notices.recv(), if notices_open => match notice {
                 Some(notice) => state.set_alert_notice(notice),
                 None => notices_open = false,
+            },
+            notice = cloud_notices.recv(), if cloud_notices_open => match notice {
+                Some(notice) => state.set_cloud_notice(notice),
+                None => cloud_notices_open = false,
             },
             event = events.next() => match event {
                 Some(Ok(Event::Key(key))) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
@@ -1277,6 +1371,7 @@ struct SetupDeviceSelectionState {
     devices: Vec<Device>,
     selected: Vec<bool>,
     focus: usize,
+    manual: bool,
     message: String,
 }
 
@@ -1287,6 +1382,7 @@ impl SetupDeviceSelectionState {
             devices,
             selected,
             focus: 0,
+            manual: false,
             message:
                 "All bound devices are selected. Space toggles; a selects all; n selects none."
                     .into(),
@@ -1316,19 +1412,34 @@ impl SetupDeviceSelectionState {
                 self.selected.fill(false);
                 SetupDeviceAction::Continue
             }
+            KeyCode::Char('m') => {
+                self.manual = !self.manual;
+                SetupDeviceAction::Continue
+            }
             KeyCode::Enter => {
-                let keys = self
+                let mut seen_device_keys = HashSet::new();
+                let selected_devices = self
                     .devices
                     .iter()
                     .zip(&self.selected)
                     .filter(|(_, selected)| **selected)
-                    .map(|(device, _)| device.device_key.clone())
                     .collect::<Vec<_>>();
-                if keys.is_empty() {
-                    self.message = "Select at least one bound device to continue".into();
+                if selected_devices.iter().any(|(device, _)| {
+                    !seen_device_keys.insert(device.device_key.to_ascii_lowercase())
+                }) {
+                    self.message = "Only one account row per device key can be configured; deselect duplicate rows.".into();
+                    return SetupDeviceAction::Continue;
+                }
+                let keys = selected_devices
+                    .into_iter()
+                    .map(|(device, _)| crate::config::device_selection_id(device))
+                    .collect::<Vec<_>>();
+                if keys.is_empty() && !self.manual {
+                    self.message =
+                        "Select at least one bound device or press m to enter a key".into();
                     SetupDeviceAction::Continue
                 } else {
-                    SetupDeviceAction::Submit(keys)
+                    SetupDeviceAction::Submit(keys, self.manual)
                 }
             }
             _ => SetupDeviceAction::Continue,
@@ -1348,8 +1459,8 @@ impl SetupDeviceSelectionState {
             .map(|(device, selected)| {
                 let mark = if *selected { "[x]" } else { "[ ]" };
                 ListItem::new(format!(
-                    "{mark} {} — {} ({})",
-                    device.device_name, device.product_name, device.device_key
+                    "{mark} {} — {} (dk: {}, pk: {})",
+                    device.device_name, device.product_name, device.device_key, device.product_key
                 ))
             })
             .collect::<Vec<_>>();
@@ -1373,9 +1484,10 @@ impl SetupDeviceSelectionState {
         );
         frame.render_widget(
             Paragraph::new(format!(
-                "{} · {}",
+                "{} · {} selected · m adds a key [{}]",
                 self.message,
-                self.selected.iter().filter(|v| **v).count()
+                self.selected.iter().filter(|v| **v).count(),
+                if self.manual { "yes" } else { "no" }
             ))
             .block(Block::default().borders(Borders::ALL))
             .wrap(Wrap { trim: true }),
@@ -1386,7 +1498,7 @@ impl SetupDeviceSelectionState {
 
 enum SetupDeviceAction {
     Continue,
-    Submit(Vec<String>),
+    Submit(Vec<String>, bool),
     Cancel,
 }
 
@@ -1394,9 +1506,9 @@ enum SetupDeviceAction {
 /// every device; callers may still let the operator deselect a subset.
 pub(crate) async fn run_setup_device_selection(
     devices: Vec<Device>,
-) -> Result<Option<Vec<String>>> {
+) -> Result<Option<(Vec<String>, bool)>> {
     if devices.is_empty() {
-        return Ok(None);
+        return Ok(Some((Vec::new(), true)));
     }
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(PecronError::InvalidInput(
@@ -1421,7 +1533,208 @@ pub(crate) async fn run_setup_device_selection(
                 match state.handle_key(key.code) {
                     SetupDeviceAction::Continue => {}
                     SetupDeviceAction::Cancel => break None,
-                    SetupDeviceAction::Submit(keys) => break Some(keys),
+                    SetupDeviceAction::Submit(keys, manual) => break Some((keys, manual)),
+                }
+            }
+            Some(Ok(Event::Resize(_, _))) | Some(Ok(_)) => {}
+            Some(Err(error)) => return Err(terminal_error(error)),
+            None => break None,
+        }
+    };
+    terminal.show_cursor().map_err(terminal_error)?;
+    Ok(result)
+}
+
+pub(crate) async fn run_setup_product_choice(
+    title: &str,
+    choices: &[String],
+) -> Result<Option<usize>> {
+    if choices.is_empty() {
+        return Ok(None);
+    }
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(PecronError::InvalidInput(
+            "the setup wizard requires an interactive terminal".into(),
+        ));
+    }
+    enable_raw_mode().map_err(terminal_error)?;
+    let _restore = TerminalRestore;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen, crossterm::cursor::Hide).map_err(terminal_error)?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(stdout)).map_err(terminal_error)?;
+    let mut events = EventStream::new();
+    let mut focus = 0_usize;
+    let result = loop {
+        terminal
+            .draw(|frame| {
+                let area = centered_rect(90, 80, frame.area());
+                let chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Min(3), Constraint::Length(2)])
+                    .split(area);
+                frame.render_widget(Clear, area);
+                let entries = choices.iter().map(|choice| ListItem::new(choice.as_str()));
+                let mut state = ListState::default().with_selected(Some(focus));
+                frame.render_stateful_widget(
+                    List::new(entries)
+                        .block(Block::default().title(title).borders(Borders::ALL))
+                        .highlight_symbol("▶ ")
+                        .highlight_style(
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    chunks[0],
+                    &mut state,
+                );
+                frame.render_widget(
+                    Paragraph::new("↑/↓: choose · Enter: confirm · Esc: cancel")
+                        .alignment(Alignment::Center),
+                    chunks[1],
+                );
+            })
+            .map_err(terminal_error)?;
+        match events.next().await {
+            Some(Ok(Event::Key(key)))
+                if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+            {
+                match key.code {
+                    KeyCode::Esc => break None,
+                    KeyCode::Enter => break Some(focus),
+                    KeyCode::Up => focus = focus.saturating_sub(1),
+                    KeyCode::Down => focus = (focus + 1).min(choices.len() - 1),
+                    KeyCode::PageUp => focus = focus.saturating_sub(10),
+                    KeyCode::PageDown => focus = (focus + 10).min(choices.len() - 1),
+                    _ => {}
+                }
+            }
+            Some(Ok(_)) => {}
+            Some(Err(error)) => return Err(terminal_error(error)),
+            None => break None,
+        }
+    };
+    terminal.show_cursor().map_err(terminal_error)?;
+    Ok(result)
+}
+
+struct SetupPollIntervalState {
+    value: String,
+    minimum: u64,
+    maximum: u64,
+    message: String,
+}
+
+impl SetupPollIntervalState {
+    fn new(current: u64, minimum: u64, maximum: u64) -> Self {
+        Self {
+            value: current.to_string(),
+            minimum,
+            maximum,
+            message: format!("Enter {minimum}–{maximum} seconds · Enter saves · Esc cancels"),
+        }
+    }
+
+    fn handle_key(&mut self, key: KeyCode) -> SetupPollIntervalAction {
+        match key {
+            KeyCode::Esc => SetupPollIntervalAction::Cancel,
+            KeyCode::Backspace => {
+                self.value.pop();
+                SetupPollIntervalAction::Continue
+            }
+            KeyCode::Char(value) if value.is_ascii_digit() && self.value.len() < 5 => {
+                self.value.push(value);
+                SetupPollIntervalAction::Continue
+            }
+            KeyCode::Enter => match self.value.parse::<u64>() {
+                Ok(value) if (self.minimum..=self.maximum).contains(&value) => {
+                    SetupPollIntervalAction::Submit(value)
+                }
+                _ => {
+                    self.message = format!(
+                        "Choose a whole number from {} to {} seconds",
+                        self.minimum, self.maximum
+                    );
+                    SetupPollIntervalAction::Continue
+                }
+            },
+            _ => SetupPollIntervalAction::Continue,
+        }
+    }
+
+    fn render(&self, frame: &mut ratatui::Frame<'_>) {
+        let popup = centered_rect(72, 45, frame.area());
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .margin(1)
+            .constraints([
+                Constraint::Length(3),
+                Constraint::Length(3),
+                Constraint::Min(2),
+            ])
+            .split(popup);
+        frame.render_widget(Clear, popup);
+        frame.render_widget(
+            Paragraph::new("How often should Pecron telemetry be collected?")
+                .block(
+                    Block::default()
+                        .title(" Setup · Poll interval ")
+                        .borders(Borders::ALL),
+                )
+                .alignment(Alignment::Center),
+            chunks[0],
+        );
+        frame.render_widget(
+            Paragraph::new(self.value.as_str())
+                .block(Block::default().title(" Seconds ").borders(Borders::ALL)),
+            chunks[1],
+        );
+        frame.render_widget(
+            Paragraph::new(self.message.as_str())
+                .alignment(Alignment::Center)
+                .wrap(Wrap { trim: true }),
+            chunks[2],
+        );
+    }
+}
+
+enum SetupPollIntervalAction {
+    Continue,
+    Submit(u64),
+    Cancel,
+}
+
+/// Collect and validate the cadence that setup will persist. Runtime refresh
+/// overrides are intentionally not passed here, so setup cannot save one by
+/// accident.
+pub(crate) async fn run_setup_poll_interval(
+    current: u64,
+    minimum: u64,
+    maximum: u64,
+) -> Result<Option<u64>> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(PecronError::InvalidInput(
+            "the setup wizard requires an interactive terminal".into(),
+        ));
+    }
+    enable_raw_mode().map_err(terminal_error)?;
+    let _restore = TerminalRestore;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen, crossterm::cursor::Hide).map_err(terminal_error)?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(stdout)).map_err(terminal_error)?;
+    let mut events = EventStream::new();
+    let mut state = SetupPollIntervalState::new(current, minimum, maximum);
+    let result = loop {
+        terminal
+            .draw(|frame| state.render(frame))
+            .map_err(terminal_error)?;
+        match events.next().await {
+            Some(Ok(Event::Key(key)))
+                if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+            {
+                match state.handle_key(key.code) {
+                    SetupPollIntervalAction::Continue => {}
+                    SetupPollIntervalAction::Cancel => break None,
+                    SetupPollIntervalAction::Submit(value) => break Some(value),
                 }
             }
             Some(Ok(Event::Resize(_, _))) | Some(Ok(_)) => {}
@@ -1438,6 +1751,108 @@ pub(crate) async fn show_setup_message(
     message: &str,
     retry_label: &str,
 ) -> Result<bool> {
+    Ok(run_setup_message(title, message, retry_label, None)
+        .await?
+        .is_some())
+}
+
+pub(crate) async fn choose_setup_discovery(transport: &str) -> Result<Option<bool>> {
+    run_setup_message(
+        &format!("{transport} discovery"),
+        "Search for nearby Pecron devices?",
+        "skip scan",
+        Some("scan"),
+    )
+    .await
+}
+
+enum SetupEntryAction<T> {
+    Continue,
+    Cancel,
+    Submit(T),
+}
+
+#[derive(Default)]
+struct SetupEntry {
+    value: zeroize::Zeroizing<String>,
+    error: Option<&'static str>,
+}
+
+impl SetupEntry {
+    fn handle_key<T>(
+        &mut self,
+        key: KeyCode,
+        parse: impl FnOnce(&str) -> std::result::Result<T, &'static str>,
+    ) -> SetupEntryAction<T> {
+        match key {
+            KeyCode::Esc => return SetupEntryAction::Cancel,
+            KeyCode::Enter => match parse(&self.value) {
+                Ok(value) => return SetupEntryAction::Submit(value),
+                Err(error) => self.error = Some(error),
+            },
+            KeyCode::Backspace => {
+                self.value.pop();
+                self.error = None;
+            }
+            KeyCode::Char(value) if !value.is_control() && self.value.len() < 4096 => {
+                self.value.push(value);
+                self.error = None;
+            }
+            _ => {}
+        }
+        SetupEntryAction::Continue
+    }
+
+    fn display(&self, masked: bool) -> Cow<'_, str> {
+        if masked {
+            Cow::Owned("•".repeat(self.value.chars().count()))
+        } else {
+            Cow::Borrowed(self.value.as_str())
+        }
+    }
+}
+
+pub(crate) async fn run_setup_lan_address(name: &str) -> Result<Option<Option<IpAddr>>> {
+    run_setup_entry(
+        &format!("LAN address for {name}"),
+        "Enter: save address or skip if empty · Esc: cancel",
+        false,
+        parse_setup_lan_address,
+    )
+    .await
+}
+
+fn parse_setup_lan_address(text: &str) -> std::result::Result<Option<IpAddr>, &'static str> {
+    if text.trim().is_empty() {
+        Ok(None)
+    } else {
+        text.trim()
+            .parse()
+            .map(Some)
+            .map_err(|_| "Enter a valid IPv4 or IPv6 address")
+    }
+}
+
+pub(crate) async fn run_setup_text_field(
+    label: &str,
+    masked: bool,
+) -> Result<Option<SecretString>> {
+    run_setup_entry(label, "Enter: continue · Esc: cancel", masked, |value| {
+        Ok(SecretString::new(value))
+    })
+    .await
+}
+
+pub(crate) async fn choose_setup_integration(label: &str, message: &str) -> Result<Option<bool>> {
+    run_setup_message(label, message, "skip", Some("configure")).await
+}
+
+async fn run_setup_entry<T>(
+    title: &str,
+    help: &str,
+    masked: bool,
+    validate: impl Fn(&str) -> std::result::Result<T, &'static str>,
+) -> Result<Option<T>> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(PecronError::InvalidInput(
             "the setup wizard requires an interactive terminal".into(),
@@ -1449,6 +1864,83 @@ pub(crate) async fn show_setup_message(
     execute!(stdout, EnterAlternateScreen, crossterm::cursor::Hide).map_err(terminal_error)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout)).map_err(terminal_error)?;
     let mut events = EventStream::new();
+    let mut state = SetupEntry::default();
+    let result = loop {
+        terminal
+            .draw(|frame| {
+                let area = centered_rect(78, 48, frame.area());
+                frame.render_widget(Clear, area);
+                frame.render_widget(
+                    Paragraph::new(vec![
+                        Line::from(title),
+                        Line::from(""),
+                        Line::from(state.display(masked)),
+                        Line::from(""),
+                        Line::from(state.error.unwrap_or(help)),
+                    ])
+                    .alignment(Alignment::Center)
+                    .wrap(Wrap { trim: true })
+                    .block(Block::default().borders(Borders::ALL)),
+                    area,
+                );
+            })
+            .map_err(terminal_error)?;
+        match events.next().await {
+            Some(Ok(Event::Key(key)))
+                if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+            {
+                match state.handle_key(key.code, &validate) {
+                    SetupEntryAction::Continue => {}
+                    SetupEntryAction::Submit(value) => break Some(value),
+                    SetupEntryAction::Cancel => break None,
+                }
+            }
+            Some(Ok(_)) => {}
+            Some(Err(error)) => return Err(terminal_error(error)),
+            None => break None,
+        }
+    };
+    terminal.show_cursor().map_err(terminal_error)?;
+    Ok(result)
+}
+
+pub(crate) async fn choose_setup_key_regeneration(cloud_available: bool) -> Result<Option<bool>> {
+    let enter_label = if cloud_available {
+        "continue with cloud access"
+    } else {
+        "skip regeneration"
+    };
+    run_setup_message(
+        "Local access keys unavailable",
+        "Regeneration may invalidate keys cached by other local clients.",
+        enter_label,
+        Some("regenerate"),
+    )
+    .await
+}
+
+async fn run_setup_message(
+    title: &str,
+    message: &str,
+    enter_label: &str,
+    alternate_label: Option<&str>,
+) -> Result<Option<bool>> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(PecronError::InvalidInput(
+            "the setup wizard requires an interactive terminal".into(),
+        ));
+    }
+    enable_raw_mode().map_err(terminal_error)?;
+    let _restore = TerminalRestore;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen, crossterm::cursor::Hide).map_err(terminal_error)?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(stdout)).map_err(terminal_error)?;
+    let mut events = EventStream::new();
+    let help = if let Some(label) = alternate_label {
+        format!("Enter: {enter_label} · Y: {label} · Esc: cancel")
+    } else {
+        format!("Enter: {enter_label} · Esc: cancel")
+    };
     loop {
         terminal
             .draw(|frame| {
@@ -1460,9 +1952,10 @@ pub(crate) async fn show_setup_message(
                         Line::from(""),
                         Line::from(message),
                         Line::from(""),
-                        Line::from(format!("Enter: {retry_label} · Esc: cancel")),
+                        Line::from(help.as_str()),
                     ])
                     .alignment(Alignment::Center)
+                    .wrap(Wrap { trim: true })
                     .block(Block::default().borders(Borders::ALL)),
                     area,
                 );
@@ -1474,16 +1967,20 @@ pub(crate) async fn show_setup_message(
             {
                 if key.code == KeyCode::Enter {
                     terminal.show_cursor().map_err(terminal_error)?;
-                    return Ok(true);
+                    return Ok(Some(false));
+                }
+                if alternate_label.is_some() && matches!(key.code, KeyCode::Char('y' | 'Y')) {
+                    terminal.show_cursor().map_err(terminal_error)?;
+                    return Ok(Some(true));
                 }
                 if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
                     terminal.show_cursor().map_err(terminal_error)?;
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
             Some(Ok(Event::Resize(_, _))) | Some(Ok(_)) => {}
             Some(Err(error)) => return Err(terminal_error(error)),
-            None => return Ok(false),
+            None => return Ok(None),
         }
     }
 }
@@ -1495,21 +1992,60 @@ pub(crate) async fn with_setup_progress<T, E>(
 where
     E: From<PecronError>,
 {
+    let (mut terminal, _restore) = setup_progress_screen(message, "Please wait…")?;
+    let result = operation.await;
+    terminal.show_cursor().map_err(terminal_error)?;
+    result
+}
+
+pub(crate) async fn with_cancellable_setup_progress<T>(
+    message: &str,
+    operation: impl Future<Output = Result<T>>,
+) -> Result<Option<T>> {
+    let (mut terminal, _restore) = setup_progress_screen(message, "Esc: cancel verification")?;
+    let result = wait_setup_verification(EventStream::new(), operation).await;
+    terminal.show_cursor().map_err(terminal_error)?;
+    result
+}
+
+async fn wait_setup_verification<T>(
+    mut events: impl futures_util::Stream<Item = io::Result<Event>> + Unpin,
+    operation: impl Future<Output = Result<T>>,
+) -> Result<Option<T>> {
+    tokio::pin!(operation);
+    loop {
+        tokio::select! {
+            biased;
+            event = events.next() => match event {
+                Some(Ok(Event::Key(key))) if (key.code == KeyCode::Esc
+                    || (matches!(key.code, KeyCode::Char('c' | 'C'))
+                        && key.modifiers.contains(KeyModifiers::CONTROL)))
+                    && key.kind == KeyEventKind::Press => return Ok(None),
+                Some(Ok(_)) => {}
+                Some(Err(error)) => return Err(terminal_error(error)),
+                None => return Ok(None),
+            },
+            result = &mut operation => return result.map(Some),
+        }
+    }
+}
+
+type SetupProgressTerminal = Terminal<CrosstermBackend<io::Stdout>>;
+
+fn setup_progress_screen(
+    message: &str,
+    hint: &str,
+) -> Result<(SetupProgressTerminal, TerminalRestore)> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(PecronError::InvalidInput(
             "the setup wizard requires an interactive terminal".into(),
-        )
-        .into());
+        ));
     }
-    enable_raw_mode().map_err(terminal_error).map_err(E::from)?;
-    let _restore = TerminalRestore;
+    enable_raw_mode().map_err(terminal_error)?;
+    let restore = TerminalRestore;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, crossterm::cursor::Hide)
-        .map_err(terminal_error)
-        .map_err(E::from)?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(stdout))
-        .map_err(terminal_error)
-        .map_err(E::from)?;
+    execute!(stdout, EnterAlternateScreen, crossterm::cursor::Hide).map_err(terminal_error)?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(stdout)).map_err(terminal_error)?;
     terminal
         .draw(|frame| {
             let area = centered_rect(78, 42, frame.area());
@@ -1520,21 +2056,15 @@ where
                     Line::from(""),
                     Line::from(message),
                     Line::from(""),
-                    Line::from("Please wait…"),
+                    Line::from(hint),
                 ])
                 .alignment(Alignment::Center)
                 .block(Block::default().borders(Borders::ALL)),
                 area,
             );
         })
-        .map_err(terminal_error)
-        .map_err(E::from)?;
-    let result = operation.await;
-    terminal
-        .show_cursor()
-        .map_err(terminal_error)
-        .map_err(E::from)?;
-    result
+        .map_err(terminal_error)?;
+    Ok((terminal, restore))
 }
 
 fn field_style(focused: bool) -> Style {
@@ -1566,6 +2096,7 @@ mod tests {
     fn sample_snapshot() -> MonitorSnapshot {
         MonitorSnapshot {
             collected_at_unix_ms: 1_700_000_000_000,
+            arrival_id_cutoff: None,
             devices: vec![DeviceStatus {
                 device_key: "E1500-SYNTH".into(),
                 device_name: "Cabin battery".into(),
@@ -1588,6 +2119,10 @@ mod tests {
                     raw: Map::from_iter([("battery_soc".into(), json!(18))]),
                     ..DeviceTelemetry::default()
                 }),
+                fresh_observations: None,
+                mqtt_resync: None,
+                mqtt_ingress_resync: None,
+                mqtt_gap_generation: None,
                 source_outcomes: vec![SourceOutcome {
                     source: TransportKind::Wifi,
                     attempted: true,
@@ -1688,24 +2223,78 @@ mod tests {
     }
 
     #[test]
+    fn manual_device_option_can_be_toggled_without_selecting_an_account_row() {
+        let mut state = SetupDeviceSelectionState::new(vec![Device {
+            product_key: "PK".into(),
+            device_key: "DK".into(),
+            ..Device::default()
+        }]);
+        assert!(matches!(
+            state.handle_key(KeyCode::Char('n')),
+            SetupDeviceAction::Continue
+        ));
+        assert!(matches!(
+            state.handle_key(KeyCode::Enter),
+            SetupDeviceAction::Continue
+        ));
+        assert!(matches!(
+            state.handle_key(KeyCode::Char('m')),
+            SetupDeviceAction::Continue
+        ));
+        assert!(matches!(
+            state.handle_key(KeyCode::Enter),
+            SetupDeviceAction::Submit(keys, true) if keys.is_empty()
+        ));
+        assert!(matches!(
+            state.handle_key(KeyCode::Char('a')),
+            SetupDeviceAction::Continue
+        ));
+        assert!(matches!(
+            state.handle_key(KeyCode::Enter),
+            SetupDeviceAction::Submit(keys, true) if keys == ["PK::DK"]
+        ));
+        assert!(matches!(
+            state.handle_key(KeyCode::Esc),
+            SetupDeviceAction::Cancel
+        ));
+    }
+
+    #[tokio::test]
+    async fn manual_device_can_cancel_active_verification() {
+        use crossterm::event::KeyEvent;
+
+        for key in [
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ] {
+            let events = futures_util::stream::iter([Ok(Event::Key(key))]);
+            let result =
+                wait_setup_verification(events, std::future::pending::<Result<()>>()).await;
+            assert!(result.unwrap().is_none());
+        }
+    }
+
+    #[test]
     fn setup_device_selection_starts_with_every_bound_device_selected() {
         let devices = vec![
             Device {
                 device_name: "E300 first".into(),
+                product_key: "PK-ONE".into(),
                 device_key: "SYNTH-ONE".into(),
                 ..Device::default()
             },
             Device {
                 device_name: "E300 second".into(),
+                product_key: "PK-TWO".into(),
                 device_key: "SYNTH-TWO".into(),
                 ..Device::default()
             },
         ];
         let mut state = SetupDeviceSelectionState::new(devices);
-        let SetupDeviceAction::Submit(all) = state.handle_key(KeyCode::Enter) else {
+        let SetupDeviceAction::Submit(all, false) = state.handle_key(KeyCode::Enter) else {
             panic!("all devices should be selected by default");
         };
-        assert_eq!(all, ["SYNTH-ONE", "SYNTH-TWO"]);
+        assert_eq!(all, ["PK-ONE::SYNTH-ONE", "PK-TWO::SYNTH-TWO"]);
 
         state.handle_key(KeyCode::Char('n'));
         assert!(matches!(
@@ -1714,14 +2303,86 @@ mod tests {
         ));
         assert!(state.message.contains("Select at least one"));
         state.handle_key(KeyCode::Char(' '));
-        let SetupDeviceAction::Submit(subset) = state.handle_key(KeyCode::Enter) else {
+        let SetupDeviceAction::Submit(subset, false) = state.handle_key(KeyCode::Enter) else {
             panic!("a selected subset should be accepted");
         };
-        assert_eq!(subset, ["SYNTH-ONE"]);
+        assert_eq!(subset, ["PK-ONE::SYNTH-ONE"]);
         assert!(matches!(
             state.handle_key(KeyCode::Char('q')),
             SetupDeviceAction::Cancel
         ));
+    }
+
+    #[test]
+    fn setup_device_selection_rejects_duplicate_keys_until_one_account_row_is_deselected() {
+        let devices = vec![
+            Device {
+                device_name: "First station".into(),
+                product_key: "PK-ONE".into(),
+                device_key: "DK-SHARED".into(),
+                ..Device::default()
+            },
+            Device {
+                device_name: "Second station".into(),
+                product_key: "PK-TWO".into(),
+                device_key: "dk-shared".into(),
+                ..Device::default()
+            },
+        ];
+        let mut state = SetupDeviceSelectionState::new(devices);
+        assert!(matches!(
+            state.handle_key(KeyCode::Enter),
+            SetupDeviceAction::Continue
+        ));
+        assert!(state.message.contains("Only one account row"));
+
+        state.handle_key(KeyCode::Char(' '));
+        let SetupDeviceAction::Submit(selected, false) = state.handle_key(KeyCode::Enter) else {
+            panic!("one selected account row should be accepted");
+        };
+        assert_eq!(selected, ["PK-TWO::dk-shared"]);
+    }
+
+    #[test]
+    fn cli_cadence_entrypoint_status_cadence_setup_tui_poll_interval_requires_a_valid_explicit_saved_value()
+     {
+        let mut state = SetupPollIntervalState::new(62, 63, 86_400);
+        assert!(matches!(
+            state.handle_key(KeyCode::Enter),
+            SetupPollIntervalAction::Continue
+        ));
+        assert!(state.message.contains("63 to 86400"));
+
+        state.handle_key(KeyCode::Backspace);
+        state.handle_key(KeyCode::Backspace);
+        state.handle_key(KeyCode::Char('7'));
+        state.handle_key(KeyCode::Char('0'));
+        assert!(matches!(
+            state.handle_key(KeyCode::Enter),
+            SetupPollIntervalAction::Submit(70)
+        ));
+
+        let mut too_large = SetupPollIntervalState::new(86_401, 63, 86_400);
+        assert!(matches!(
+            too_large.handle_key(KeyCode::Enter),
+            SetupPollIntervalAction::Continue
+        ));
+        assert!(matches!(
+            too_large.handle_key(KeyCode::Esc),
+            SetupPollIntervalAction::Cancel
+        ));
+
+        let mut local = SetupPollIntervalState::new(1, 1, 86_400);
+        assert!(matches!(
+            local.handle_key(KeyCode::Enter),
+            SetupPollIntervalAction::Submit(1)
+        ));
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| state.render(frame)).unwrap();
+        let rendered = buffer_lines(&terminal).join("\n");
+        assert!(rendered.contains("Setup · Poll interval"));
+        assert!(rendered.contains("70"));
     }
 
     #[test]
@@ -1782,7 +2443,10 @@ mod tests {
         terminal.draw(|frame| state.render(frame)).unwrap();
         let help = buffer_lines(&terminal).join("\n");
         assert!(help.contains("Keyboard guide"));
-        assert!(help.contains("q or Esc"));
+        assert!(
+            help.contains("q or Esc"),
+            "help did not show exit key:\n{help}"
+        );
         state.handle_key(KeyCode::Esc);
         for (key, expected) in [
             (KeyCode::Char('2'), "Device details"),
@@ -1825,6 +2489,7 @@ mod tests {
                 online: Some(false),
                 mqtt_connected: Some(false),
                 system_error_code: Some(4021),
+                mqtt_ingress_resync: None,
             });
         let mut state = TuiState::new(Duration::from_secs(70), 20);
         state.update_snapshot(snapshot);
@@ -1844,5 +2509,117 @@ mod tests {
         assert!(diagnostics.contains("Cloud availability: offline · MQTT session: disconnected"));
         assert!(diagnostics.contains("Sanitized Pecron system code: 4021"));
         assert!(!diagnostics.contains("device offline"));
+    }
+
+    #[test]
+    fn cloud_mqtt_actionable_guidance_survives_repeat_warnings_and_first_snapshot_delay() {
+        let mut state = TuiState::new(Duration::from_secs(70), 20);
+        state.set_cloud_notice(
+            "Pecron cloud reported system code 4007 (device is not bound); verify product_key/device_key.".into(),
+        );
+        state.set_cloud_notice(
+            "Pecron cloud system code 4026 (Insufficient resources) indicates the per-account polling rate limit.".into(),
+        );
+        state.set_cloud_notice(
+            "Current poll interval=85s; raise it to at least 70s using the CLI poll interval setting.".into(),
+        );
+        for _ in 0..20 {
+            state.set_cloud_notice(
+                "Pecron cloud system code 4026 (Insufficient resources) indicates the per-account polling rate limit.".into(),
+            );
+        }
+        state.view = View::Diagnostics;
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        terminal.draw(|frame| state.render(frame)).unwrap();
+        let diagnostics = buffer_lines(&terminal).join("\n");
+        assert!(diagnostics.contains("Sanitized Pecron cloud guidance:"));
+        assert!(diagnostics.contains("Code 4007 guidance:"));
+        assert!(diagnostics.contains("Code 4026 warning (21 occurrence(s))"));
+        assert!(diagnostics.contains("Quota remediation:"));
+        assert!(diagnostics.contains("Current poll interval=85s"));
+        assert!(state.status_message.contains("open Connection diagnostics"));
+        assert!(!diagnostics.contains("vendor-secret"));
+
+        let mut empty_state = TuiState::new(Duration::from_secs(70), 20);
+        empty_state.set_cloud_notice(
+            "Pecron cloud system code 4026 (Insufficient resources) indicates the per-account polling rate limit.".into(),
+        );
+        empty_state.set_cloud_notice("Current poll interval=85s; raise it to at least 70s.".into());
+        empty_state.view = View::Diagnostics;
+        terminal.draw(|frame| empty_state.render(frame)).unwrap();
+        let without_snapshot = buffer_lines(&terminal).join("\n");
+        assert!(without_snapshot.contains("Waiting for the first status snapshot"));
+        assert!(without_snapshot.contains("Quota remediation:"));
+        assert!(empty_state.handle_key(KeyCode::PageDown) == TuiAction::Continue);
+        assert_eq!(empty_state.diagnostics_scroll, 6);
+
+        let mut long_interval = TuiState::new(Duration::from_secs(4_007), 20);
+        long_interval.set_cloud_notice(
+            "Pecron cloud reported system code 4007 (device is not bound); verify product_key/device_key.".into(),
+        );
+        long_interval.set_cloud_notice(
+            "Current poll interval=4007s; raise it to at least 70s using the host poll interval setting, then restart.".into(),
+        );
+        assert!(
+            long_interval
+                .cloud_4007_guidance
+                .as_deref()
+                .is_some_and(|notice| {
+                    notice.starts_with("Pecron cloud reported system code 4007 ")
+                })
+        );
+        assert!(
+            long_interval
+                .cloud_4026_remediation
+                .as_deref()
+                .is_some_and(|notice| { notice.contains("Current poll interval=4007s") })
+        );
+    }
+    #[test]
+    fn tui_setup_local_choices_skip_and_manual_address_validates_typed_ip() {
+        let mut input = SetupEntry::default();
+        assert!(matches!(
+            input.handle_key(KeyCode::Enter, parse_setup_lan_address),
+            SetupEntryAction::Submit(None)
+        ));
+        for c in "192.168.1.999".chars() {
+            input.handle_key(KeyCode::Char(c), parse_setup_lan_address);
+        }
+        assert!(matches!(
+            input.handle_key(KeyCode::Enter, parse_setup_lan_address),
+            SetupEntryAction::Continue
+        ));
+        assert!(input.error.is_some());
+        for _ in 0..3 {
+            input.handle_key(KeyCode::Backspace, parse_setup_lan_address);
+        }
+        for c in "50".chars() {
+            input.handle_key(KeyCode::Char(c), parse_setup_lan_address);
+        }
+        assert!(matches!(
+            input.handle_key(KeyCode::Enter, parse_setup_lan_address),
+            SetupEntryAction::Submit(Some(address)) if address == "192.168.1.50".parse::<IpAddr>().unwrap()
+        ));
+        assert!(matches!(
+            input.handle_key(KeyCode::Esc, parse_setup_lan_address),
+            SetupEntryAction::Cancel
+        ));
+    }
+
+    #[test]
+    fn setup_optional_integrations_preserve_existing_configuration_masks_tui_secrets() {
+        let mut entry = SetupEntry::default();
+        for c in "synthetic MQTT password".chars() {
+            entry.handle_key(KeyCode::Char(c), |_| Ok(()));
+        }
+        assert_eq!(
+            entry.display(true),
+            "•".repeat("synthetic MQTT password".len())
+        );
+        assert!(!entry.display(true).contains("synthetic"));
+        assert!(matches!(
+            entry.handle_key(KeyCode::Esc, |_| Ok(())),
+            SetupEntryAction::Cancel
+        ));
     }
 }

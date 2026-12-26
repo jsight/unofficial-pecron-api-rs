@@ -1,0 +1,12 @@
+{
+  "devices": [
+    {
+      "enabled": false,
+      "device_key": "REPLACE_WITH_DEVICE_KEY",
+      "model": "E300LFP",
+      "auth_key_base64": "REPLACE_WITH_LOCAL_AUTH_KEY",
+      "lan_ip": "192.168.1.60",
+      "ble_address": "AA:BB:CC:DD:EE:FF"
+    }
+  ]
+}

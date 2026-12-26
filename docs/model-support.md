@@ -8,8 +8,8 @@ specific model exposes every sensor, TSL property, port, or control.
 ## Rated battery capacity
 
 The values below are the current `battery_capacity_wh` lookup in
-[`src/monitor.rs`](../src/monitor.rs). Matching ignores spaces and punctuation
-and is case-insensitive.
+[`src/monitor.rs`](https://github.com/jsight/unofficial-pecron-api-rs/blob/main/src/monitor.rs).
+Matching ignores spaces and punctuation and is case-insensitive.
 
 | Model identifier | Rated capacity |
 | --- | ---: |
@@ -74,8 +74,11 @@ Local TCP evidence also differs by model. Upstream hardware testing confirms
 multi-packet E3800LFP reads, but its latest quirks note describes normal
 E3600LFP local telemetry as inconsistent and not yet verified. Treat E3600LFP
 local status as experimental and prefer cloud telemetry when available.
-F5000LFP local TCP has been reported to return no status fields and to accept
-settings writes without applying them. For F5000LFP settings writes, select
+F5000LFP can return full telemetry over local TCP, with intermittent empty
+responses even after a successful handshake. The monitor tries one fresh
+session after an empty read. For Wi-Fi diagnostics, use
+`pecron --mode wifi -v status`. Some F5000LFP units accept local settings
+writes without applying them. For F5000LFP settings writes, select
 REST explicitly (for example, `pecron set --mode rest ...`) and verify again
 after allowing for cloud propagation; do not blindly repeat a write after an
 immediate stale read-back. These are upstream hardware observations, not
@@ -95,3 +98,21 @@ local datapoint ID from a sensor name. The upstream
 [`test_tsl_gating.py`](https://github.com/attractify-logan/pecron-monitor/blob/main/tests/unit/test_tsl_gating.py)
 and API [`test_models.py`](https://github.com/jsight/unofficial-pecron-api/blob/main/tests/test_models.py)
 are reference contracts for TSL behavior.
+
+### E1000LFP AC charging power
+
+Home Assistant maps the E1000LFP charging indexes `0` through `3` to
+`25%`, `50%`, `75%`, and `100%`. Discovery offers the steps allowed by
+the selected writable TSL, and commands accept a listed percentage or raw
+index. The product key or normalized model name identifies the station even
+when its display name is customized.
+
+### WB12200 Home Assistant discovery
+
+The bridge publishes the WB12200 charging and discharge limits, heating
+mode, fault alarm, and beep state. Beep/Voice Alert uses a read-only MQTT
+binary sensor with the upstream unique ID and state template. The bridge
+clears the legacy switch discovery topic because Home Assistant requires a
+command topic for MQTT switches.
+[MQTT binary sensor](https://www.home-assistant.io/integrations/binary_sensor.mqtt/)
+· [MQTT Switch schema](https://www.home-assistant.io/integrations/switch.mqtt/#command_topic)

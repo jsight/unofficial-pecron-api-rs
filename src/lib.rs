@@ -40,18 +40,20 @@ pub use alerts::{
     AlertManager, AlertNotification, AlertReport, AlertSender, ReqwestAlertSender,
 };
 pub use cloud::fallback::{
-    CloudPollMode, CloudPollPolicy, CloudRecoveryCooldown, CloudRetryPolicy,
+    CloudPollMode, CloudPollPolicy, CloudRecoveryCooldown, CloudRecoveryState, CloudRetryPolicy,
     DEFAULT_CLOUD_POLL_INTERVAL, MIN_CLOUD_POLL_INTERVAL, RECOMMENDED_CLOUD_POLL_INTERVAL,
     should_fetch_rest,
 };
 #[cfg(feature = "cloud-mqtt")]
 pub use cloud::mqtt::{
-    CloudMqttConfig, CloudMqttEvent, CloudMqttHandle, CloudMqttSession, MqttConnection,
-    MqttConnectionEvent, MqttConnector, MqttDevice, MqttReconnectPolicy,
+    CloudMqttConfig, CloudMqttEvent, CloudMqttHandle, CloudMqttIngressEvent, CloudMqttSession,
+    MqttConnection, MqttConnectionEvent, MqttConnector, MqttDevice, MqttPublishAdmission,
+    MqttReconnectPolicy, MqttSubscribeAdmission,
 };
+pub use cloud_api::{AccountDeviceSnapshot, ProductTslCatalog};
 pub use cloud_auth::{
-    CloudClient, CloudCredentialSource, CloudCredentials, CloudTokens, RegionSettings,
-    region_settings,
+    CloudClient, CloudCredentialSource, CloudCredentials, CloudLoginPreference, CloudRenewalDevice,
+    CloudRenewalHandoff, CloudSessionRenewal, CloudTokens, RegionSettings, region_settings,
 };
 #[cfg(feature = "ble")]
 pub use config::match_ble_advertisement;
@@ -64,14 +66,17 @@ pub use config::{
 };
 #[cfg(feature = "ble")]
 pub use controls::BleControlBackend;
-#[cfg(feature = "cloud-mqtt")]
-pub use controls::CloudMqttControlBackend;
 pub use controls::{
-    BackendWrite, CloudRestControlBackend, ControlAlias, ControlBackend, ControlProbePolicy,
+    BackendWrite, CloudRestControlBackend, CloudRestControlSession, ControlAlias, ControlBackend,
+    ControlProbeCompletion, ControlProbeFailure, ControlProbeOperation, ControlProbePolicy,
     ControlProbeReport, ControlProbeStopReason, ControlResult, ControlRouter, ControlVerification,
-    ProbeRestoration, WifiControlBackend, control_datapoints_with_overrides,
-    default_control_datapoints, normalize_probe_integer, validate_control_value,
+    ProbeRestoration, WifiControlBackend, control_datapoints_for_tsl,
+    control_datapoints_with_overrides, default_control_datapoints, default_control_tsl,
+    is_default_control_tsl, normalize_probe_integer, select_control_tsl_catalog,
+    tsl_or_default_controls, validate_control_value,
 };
+#[cfg(feature = "cloud-mqtt")]
+pub use controls::{CloudMqttControlBackend, CloudMqttControlSession};
 pub use diagnostics::{
     CloudDiagnosticApi, ControlCatalog, DiagnosticCheck, DiagnosticDevice, DiagnosticReport,
     DiagnosticState, RawField, RawInspection, SourceDiagnostic, inspect_controls,
@@ -80,7 +85,8 @@ pub use diagnostics::{
 pub use energy::{DEFAULT_ENERGY_MAX_GAP, ENERGY_CHANNELS, EnergyClock, EnergyIntegrator};
 pub use error::{PecronError, Result};
 pub use home_assistant::{
-    HaControlCommand, HaMqttMessage, HaMqttPublisher, HomeAssistantBridge, HomeAssistantMqttConfig,
+    DEFAULT_HA_STALE_AFTER, HaControlCommand, HaMqttMessage, HaMqttPublisher, HomeAssistantBridge,
+    HomeAssistantMqttConfig,
 };
 pub use model::{
     CommandResult, Device, DeviceProperties, PropertyValue, RawProperty, Region, SecretString,
@@ -88,27 +94,34 @@ pub use model::{
 };
 pub use monitor::{
     ChargingPackStatus, DeviceStatus, Monitor, MonitorDevice, MonitorPolicy, MonitorQuality,
-    MonitorSnapshot, battery_capacity_wh, format_duration_minutes,
+    MonitorSnapshot, battery_capacity_wh, format_duration_minutes, is_local_shutdown_zero_frame,
 };
 pub use output_state::{OutputSnapshot, OutputStateStore};
 pub use restore::{
     RestoreActionExecutor, RestoreManager, RestoreOutcome, RestorePlan, RestoreReport,
 };
 pub use rules::{
-    AutomationEngine, InitialDeviceSnapshot, ProcessRuleCommandExecutor, RoutedRuleExecutor,
-    RuleActionExecutor, RuleCommandExecutor, RuleCommandRequest, RuleDevice, RuleEvaluationContext,
-    RuleExecution, RuleStateStore, parse_rule_command_argv, rule_time_window_matches,
+    AutomationEngine, InitialDeviceSnapshot, ManagedRuleRuntime, ProcessRuleCommandExecutor,
+    RoutedRuleExecutor, RuleActionExecutor, RuleCommandExecutor, RuleCommandOutput,
+    RuleCommandRequest, RuleControlOutcome, RuleDevice, RuleEvaluationContext, RuleExecution,
+    RuleStateStore, parse_rule_command_argv, rule_time_window_matches,
 };
 pub use telemetry::{
     DeviceTelemetry, SENSOR_FIELD_MAPPINGS, SensorFieldMapping, supports_any_tsl_code,
 };
+#[cfg(feature = "cloud-mqtt")]
+pub use transport::selection::CloudMqttStatusSource;
 pub use transport::selection::{
     CloudAvailabilityCache, CloudAvailabilitySnapshot, CloudRestStatusSource, CoordinatedStatus,
-    LanAddressPersister, MqttStatusCache, RecoveringWifiStatusSource, SourceObservation,
-    SourceOutcome, StatusSource, TcpWifiStatusSourceFactory, TelemetryQuality,
-    TransportCoordinator, TransportKind, TransportMode, TransportPolicy, WifiAddressDiscovery,
-    WifiRecoveryPolicy, WifiStatusSourceFactory, WifiTcpStatusSource,
+    LanAddressPersister, MqttIngressResync, MqttOrderedHistoryGap, MqttOrderedIngressGap,
+    MqttOrderedPacket, MqttOrderedRead, MqttOrderedSubscription, MqttStatusCache, MqttStatusRead,
+    MqttStatusResync, MqttStatusSubscription, PollIntervalGuidanceTarget,
+    RecoveringWifiStatusSource, SourceObservation, SourceOutcome, StatusReadError, StatusSource,
+    TcpWifiStatusSourceFactory, TelemetryQuality, TransportCoordinator, TransportKind,
+    TransportMode, TransportPolicy, WifiAddressDiscovery, WifiRecoveryPolicy,
+    WifiSessionCoordinator, WifiStatusSourceFactory, WifiTcpStatusSource,
 };
+pub use transport::{READ_ONLY_LOCAL_COMMANDS, ReadOnlyCommandGuard};
 pub use warmup::{
     CloudHighFrequencyReportingControl, HighFrequencyReportingControl, HighFrequencyWarmupPolicy,
     HighFrequencyWarmupReport, HighFrequencyWarmupSession, HighFrequencyWarmupTarget,
@@ -124,7 +137,8 @@ pub mod prelude {
     #[cfg(feature = "ble")]
     pub use crate::transport::selection::BleStatusSource;
     pub use crate::transport::selection::{
-        CloudAvailabilityCache, SourceObservation, StatusSource,
+        CloudAvailabilityCache, MqttOrderedHistoryGap, MqttOrderedIngressGap, MqttOrderedPacket,
+        MqttOrderedRead, MqttOrderedSubscription, SourceObservation, StatusSource,
     };
     pub use crate::{
         AppConfig, CloudClient, CloudCredentialSource, CloudCredentials, CloudTokens,
@@ -139,5 +153,7 @@ pub mod prelude {
         RestoreManager, RestorePlan, RuleActionExecutor, RuleDevice, RuleEvaluationContext,
     };
     #[cfg(feature = "cloud-mqtt")]
-    pub use crate::{CloudMqttConfig, CloudMqttEvent, CloudMqttSession};
+    pub use crate::{CloudMqttConfig, CloudMqttEvent, CloudMqttIngressEvent, CloudMqttSession};
 }
+#[cfg(feature = "cli")]
+extern crate self as unofficial_pecron_api_rs;

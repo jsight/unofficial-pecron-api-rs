@@ -32,6 +32,7 @@ impl FakeCloud {
             catalog: Map::from_iter([("product-1".into(), json!("E1500 LFP"))]),
             tsl: vec![
                 TslProperty {
+                    datapoint_id: None,
                     code: "zeta_switch".into(),
                     name: "Zeta".into(),
                     data_type: "bool".into(),
@@ -42,6 +43,7 @@ impl FakeCloud {
                     int_spec: None,
                 },
                 TslProperty {
+                    datapoint_id: None,
                     code: "alpha_mode".into(),
                     name: "Mode".into(),
                     data_type: "enum".into(),
@@ -122,7 +124,7 @@ fn configured_device() -> ConfigDevice {
         product_name: Some("E1500 LFP".into()),
         auth_key: Some(SecretString::new("AAAAAAAAAAAAAAAAAAAAAA==")),
         lan_ip: Some("192.0.2.55".parse().unwrap()),
-        ble_enabled: true,
+        ble_enabled: Some(true),
         ble_address: Some("AA:BB:CC:DD:EE:FF".into()),
         ..ConfigDevice::default()
     }
@@ -167,6 +169,10 @@ fn status_with_sensitive_raw() -> DeviceStatus {
             raw,
             ..DeviceTelemetry::default()
         }),
+        fresh_observations: None,
+        mqtt_resync: None,
+        mqtt_ingress_resync: None,
+        mqtt_gap_generation: None,
         source_outcomes: vec![
             SourceOutcome {
                 source: TransportKind::Ble,
@@ -203,6 +209,7 @@ async fn offline_status_diagnostics_preserve_local_data_and_cloud_guidance() {
         online: Some(false),
         mqtt_connected: Some(false),
         system_error_code: Some(4021),
+        mqtt_ingress_resync: None,
     });
     let report = DiagnosticReport::collect(&configured_app(), None, &[status]).await;
     let device = &report.devices[0];
@@ -273,7 +280,7 @@ async fn report_warns_when_device_key_is_bound_under_another_product() {
     let mut cloud = FakeCloud::successful();
     cloud.devices[0].product_key = "other-product".into();
     let mut config = configured_app();
-    config.devices[0].product_key = "PRODUCT-1".into();
+    config.devices[0].product_key = "product-1".into();
     let report = DiagnosticReport::collect(&config, Some(&cloud), &[]).await;
     let device = &report.devices[0];
 
@@ -432,7 +439,7 @@ async fn offline_monitor_status_adds_a_reachability_recommendation() {
 fn sensitive_values_are_redacted_recursively_without_dropping_unknown_data() {
     let value = json!({
         "nested": [
-            {"authKey": "secret", "deviceKey": "preserved-device-key"},
+            {"authKey": "secret", "product_key": "product-secret", "deviceKey": "preserved-device-key"},
             {"refresh_token": "refresh-secret", "future_metric": 42}
         ],
         "wrapped_json": "{\"access_token\":\"wrapped-secret\",\"future_metric\":7}",
@@ -441,6 +448,7 @@ fn sensitive_values_are_redacted_recursively_without_dropping_unknown_data() {
     });
     let redacted = redact_sensitive_value(&value);
     assert_eq!(redacted["nested"][0]["authKey"], "[REDACTED]");
+    assert_eq!(redacted["nested"][0]["product_key"], "[REDACTED]");
     assert_eq!(redacted["nested"][0]["deviceKey"], "preserved-device-key");
     assert_eq!(redacted["nested"][1]["refresh_token"], "[REDACTED]");
     assert_eq!(redacted["nested"][1]["future_metric"], 42);

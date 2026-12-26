@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     env,
     fs::{self, OpenOptions},
-    io::Write,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -49,6 +49,10 @@ impl SystemEnergyClock {
     }
 }
 
+pub(crate) fn system_energy_clock() -> Arc<dyn EnergyClock> {
+    Arc::new(SystemEnergyClock::new())
+}
+
 impl EnergyClock for SystemEnergyClock {
     fn now(&self) -> Duration {
         self.start.elapsed()
@@ -57,7 +61,7 @@ impl EnergyClock for SystemEnergyClock {
 
 #[derive(Debug, Clone, Copy)]
 struct Sample {
-    at: Duration,
+    at_nanos: i128,
     watts: f64,
 }
 
@@ -71,6 +75,9 @@ pub struct EnergyIntegrator {
     path: PathBuf,
     max_gap: Duration,
     clock: Arc<dyn EnergyClock>,
+    observation_clock_anchor: Option<(tokio::time::Instant, i128)>,
+    last_observations: HashMap<String, (tokio::time::Instant, u64)>,
+    pending_reports: HashMap<String, BTreeMap<String, f64>>,
     totals: BTreeMap<String, BTreeMap<String, f64>>,
     samples: HashMap<String, HashMap<String, Sample>>,
     dirty: bool,
@@ -108,6 +115,9 @@ impl EnergyIntegrator {
             path,
             max_gap,
             clock,
+            observation_clock_anchor: None,
+            last_observations: HashMap::new(),
+            pending_reports: HashMap::new(),
             totals,
             samples: HashMap::new(),
             dirty: false,
@@ -132,8 +142,56 @@ impl EnergyIntegrator {
         if readings.is_empty() {
             return Ok(BTreeMap::new());
         }
+        self.update_at_nanos(device_key, readings, self.clock.now().as_nanos() as i128)
+    }
 
-        let observed_at = self.clock.now();
+    pub(crate) fn update_observation(
+        &mut self,
+        device_key: &str,
+        readings: &Map<String, Value>,
+        observed_at: tokio::time::Instant,
+        arrival_id: u64,
+    ) -> Result<BTreeMap<String, f64>> {
+        let order = (observed_at, arrival_id);
+        let previous = self.last_observations.get(device_key).copied();
+        if previous.is_some_and(|previous| order < previous) {
+            return Ok(BTreeMap::new());
+        }
+        if readings.is_empty() || previous == Some(order) {
+            // A replay or a packet without power can retry publication after
+            // a failed save, without adding or replacing any sample.
+            return if self.pending_reports.contains_key(device_key) {
+                self.finish_update(device_key, BTreeMap::new())
+            } else {
+                Ok(BTreeMap::new())
+            };
+        }
+        let (source_clock, sampled_nanos) =
+            *self.observation_clock_anchor.get_or_insert_with(|| {
+                (
+                    tokio::time::Instant::now(),
+                    self.clock.now().as_nanos() as i128,
+                )
+            });
+        let offset = if observed_at >= source_clock {
+            observed_at.duration_since(source_clock).as_nanos() as i128
+        } else {
+            -(source_clock.duration_since(observed_at).as_nanos() as i128)
+        };
+        self.last_observations.insert(device_key.to_owned(), order);
+        self.update_at_nanos(device_key, readings, sampled_nanos + offset)
+    }
+
+    pub(crate) fn forget_sampling_baseline(&mut self, device_key: &str) {
+        self.samples.remove(device_key);
+    }
+
+    fn update_at_nanos(
+        &mut self,
+        device_key: &str,
+        readings: &Map<String, Value>,
+        observed_at_nanos: i128,
+    ) -> Result<BTreeMap<String, f64>> {
         let totals = self.totals.entry(device_key.to_owned()).or_default();
         let samples = self.samples.entry(device_key.to_owned()).or_default();
         let mut available = BTreeMap::new();
@@ -143,7 +201,7 @@ impl EnergyIntegrator {
             let Some(raw) = readings.get(channel) else {
                 continue;
             };
-            let Some(watts) = valid_power(raw) else {
+            let Some(watts) = nonnegative_finite_number(raw) else {
                 samples.remove(channel);
                 continue;
             };
@@ -152,7 +210,7 @@ impl EnergyIntegrator {
             let previous = samples.insert(
                 channel.to_owned(),
                 Sample {
-                    at: observed_at,
+                    at_nanos: observed_at_nanos,
                     watts,
                 },
             );
@@ -161,15 +219,13 @@ impl EnergyIntegrator {
             let Some(previous) = previous else {
                 continue;
             };
-            let Some(elapsed) = observed_at.checked_sub(previous.at) else {
-                continue;
-            };
-            if elapsed.is_zero() || elapsed > self.max_gap {
+            let elapsed_nanos = observed_at_nanos - previous.at_nanos;
+            if elapsed_nanos <= 0 || elapsed_nanos as u128 > self.max_gap.as_nanos() {
                 continue;
             }
 
-            let elapsed_ms = elapsed.as_secs_f64();
-            let increment = ((previous.watts + watts) / 2.0) * elapsed_ms / 3_600_000.0;
+            let elapsed_seconds = elapsed_nanos as f64 / 1_000_000_000.0;
+            let increment = ((previous.watts + watts) / 2.0) * elapsed_seconds / 3_600_000.0;
             let new_total = *total + increment;
             if increment.is_finite() && increment > 0.0 && new_total.is_finite() {
                 *total = new_total;
@@ -181,11 +237,34 @@ impl EnergyIntegrator {
         if changed {
             self.dirty = true;
         }
+        self.finish_update(device_key, available)
+    }
+
+    fn finish_update(
+        &mut self,
+        device_key: &str,
+        mut available: BTreeMap<String, f64>,
+    ) -> Result<BTreeMap<String, f64>> {
+        if let Err(error) = self.flush_dirty() {
+            self.pending_reports
+                .entry(device_key.to_owned())
+                .or_default()
+                .append(&mut available);
+            return Err(error);
+        }
+        if let Some(mut pending) = self.pending_reports.remove(device_key) {
+            pending.append(&mut available);
+            return Ok(pending);
+        }
+        Ok(available)
+    }
+
+    fn flush_dirty(&mut self) -> Result<()> {
         if self.dirty {
             self.save_totals()?;
             self.dirty = false;
         }
-        Ok(available)
+        Ok(())
     }
 
     fn save_totals(&self) -> Result<()> {
@@ -197,8 +276,11 @@ impl EnergyIntegrator {
         fs::create_dir_all(parent).map_err(|_| {
             PecronError::InvalidInput("energy counter state directory cannot be created".into())
         })?;
+        self.save_totals_to_temporary(&temporary_path(&self.path))
+    }
+
+    fn save_totals_to_temporary(&self, temporary: &Path) -> Result<()> {
         let payload = serde_json::to_vec_pretty(&json!({"devices": self.totals}))?;
-        let temporary = temporary_path(&self.path);
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -207,10 +289,10 @@ impl EnergyIntegrator {
             options.mode(0o600);
         }
 
-        let result = (|| {
-            let mut file = options.open(&temporary).map_err(|_| {
-                PecronError::InvalidInput("energy counter state file cannot be created".into())
-            })?;
+        let mut file = options.open(temporary).map_err(|_| {
+            PecronError::InvalidInput("energy counter state file cannot be created".into())
+        })?;
+        let result = (move || {
             file.write_all(&payload).map_err(|_| {
                 PecronError::InvalidInput("energy counter state file cannot be written".into())
             })?;
@@ -218,21 +300,9 @@ impl EnergyIntegrator {
                 PecronError::InvalidInput("energy counter state file cannot be synced".into())
             })?;
             drop(file);
-            fs::rename(&temporary, &self.path).map_err(|_| {
+            fs::rename(temporary, &self.path).map_err(|_| {
                 PecronError::InvalidInput("energy counter state file cannot be replaced".into())
-            })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600)).map_err(
-                    |_| {
-                        PecronError::InvalidInput(
-                            "energy counter state permissions cannot be restricted".into(),
-                        )
-                    },
-                )?;
-            }
-            Ok(())
+            })
         })();
         if result.is_err() {
             let _ = fs::remove_file(temporary);
@@ -245,11 +315,16 @@ fn resolve_state_path(configured_path: Option<PathBuf>) -> Result<PathBuf> {
     let environment_path = env::var_os(ENERGY_STATE_ENV)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
-    let path = match preferred_state_path(environment_path, configured_path) {
-        Some(path) => path,
-        None => default_state_path()?,
-    };
-    expand_home(path)
+    if let Some(path) = preferred_state_path(environment_path, configured_path) {
+        return crate::rules::expand_user_home(path).map_err(|_| {
+            PecronError::InvalidInput("cannot expand user home in energy state path".into())
+        });
+    }
+    crate::rules::home_dir()
+        .map(|home| home.join(ENERGY_STATE_FILE))
+        .ok_or_else(|| {
+            PecronError::InvalidInput("cannot locate a home directory for energy state".into())
+        })
 }
 
 fn preferred_state_path(
@@ -259,39 +334,38 @@ fn preferred_state_path(
     environment_path.or(configured_path)
 }
 
-fn default_state_path() -> Result<PathBuf> {
-    let home = env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .ok_or_else(|| {
-            PecronError::InvalidInput("cannot locate a home directory for energy state".into())
-        })?;
-    Ok(home.join(ENERGY_STATE_FILE))
-}
-
-fn expand_home(path: PathBuf) -> Result<PathBuf> {
-    let text = path.to_string_lossy();
-    if text == "~" || text.starts_with("~/") || text.starts_with("~\\") {
-        let home = env::var_os("HOME")
-            .or_else(|| env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-            .ok_or_else(|| {
-                PecronError::InvalidInput("cannot expand home in energy state path".into())
-            })?;
-        if text == "~" {
-            return Ok(home);
-        }
-        let suffix = text[2..].replace('\\', std::path::MAIN_SEPARATOR_STR);
-        return Ok(home.join(suffix));
-    }
-    Ok(path)
-}
-
 fn load_totals(path: &Path) -> BTreeMap<String, BTreeMap<String, f64>> {
-    let Ok(payload) = fs::read(path) else {
-        return BTreeMap::new();
+    load_totals_with_warning(path, |warning| {
+        crate::diagnostics::warn_state_read(module_path!(), warning);
+    })
+}
+
+fn load_totals_with_warning(
+    path: &Path,
+    mut warning: impl FnMut(std::fmt::Arguments<'_>),
+) -> BTreeMap<String, BTreeMap<String, f64>> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let payload = match fs::read(path) {
+        Ok(payload) => payload,
+        Err(error)
+            if error.kind() == ErrorKind::NotFound
+                && fs::symlink_metadata(path)
+                    .is_err_and(|metadata| metadata.kind() == ErrorKind::NotFound) =>
+        {
+            return BTreeMap::new();
+        }
+        Err(error) => {
+            warning(format_args!(
+                "Could not read energy state {name:?} ({:?}); treating counters as empty",
+                error.kind()
+            ));
+            return BTreeMap::new();
+        }
     };
     let Ok(payload) = serde_json::from_slice::<Value>(&payload) else {
+        warning(format_args!(
+            "Could not read energy state {name:?} (invalid JSON); treating counters as empty"
+        ));
         return BTreeMap::new();
     };
     let Some(devices) = payload.get("devices").and_then(Value::as_object) else {
@@ -305,7 +379,10 @@ fn load_totals(path: &Path) -> BTreeMap<String, BTreeMap<String, f64>> {
         };
         let mut channels = BTreeMap::new();
         for channel in ENERGY_CHANNELS {
-            if let Some(value) = raw_channels.get(channel).and_then(valid_energy) {
+            if let Some(value) = raw_channels
+                .get(channel)
+                .and_then(nonnegative_finite_number)
+            {
                 channels.insert(channel.to_owned(), value);
             }
         }
@@ -316,17 +393,14 @@ fn load_totals(path: &Path) -> BTreeMap<String, BTreeMap<String, f64>> {
     totals
 }
 
-fn valid_power(raw: &Value) -> Option<f64> {
-    numeric_value(raw).filter(|value| value.is_finite() && *value >= 0.0)
-}
-
-fn valid_energy(raw: &Value) -> Option<f64> {
-    numeric_value(raw).filter(|value| value.is_finite() && *value >= 0.0)
-}
-
-fn numeric_value(raw: &Value) -> Option<f64> {
-    raw.as_f64()
-        .or_else(|| raw.as_str()?.trim().parse::<f64>().ok())
+fn nonnegative_finite_number(raw: &Value) -> Option<f64> {
+    let value = match raw {
+        Value::Bool(value) => f64::from(u8::from(*value)),
+        Value::Number(number) => number.as_f64()?,
+        Value::String(text) => crate::model::parse_python_float(text)?,
+        _ => return None,
+    };
+    (value.is_finite() && value >= 0.0).then_some(value)
 }
 
 fn temporary_path(path: &Path) -> PathBuf {
@@ -347,6 +421,223 @@ mod tests {
     use serde_json::{Map, Value, json};
 
     use super::{DEFAULT_ENERGY_MAX_GAP, EnergyClock, EnergyIntegrator};
+
+    #[test]
+    fn energy_numeric_coercion() {
+        for (input, expected) in [
+            (json!(true), Some(1.0)),
+            (json!(false), Some(0.0)),
+            (json!(120), Some(120.0)),
+            (json!(2.5), Some(2.5)),
+            (json!(" +１_０００.２５ "), Some(1000.25)),
+            (json!("１２"), Some(12.0)),
+            (json!("\u{a0}2.5e2\u{a0}"), Some(250.0)),
+            (json!("1__0"), None),
+            (json!("1_.0"), None),
+            (json!("1_"), None),
+            (json!(-1), None),
+            (json!("-0.01"), None),
+            (json!("NaN"), None),
+            (json!("Infinity"), None),
+            (json!("1e999"), None),
+            (json!([]), None),
+            (json!({}), None),
+            (Value::Null, None),
+        ] {
+            assert_eq!(
+                super::nonnegative_finite_number(&input),
+                expected,
+                "{input}"
+            );
+        }
+
+        let root =
+            std::env::temp_dir().join(format!("pecron-energy-coercion-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("energy.json");
+        fs::write(
+            &path,
+            r#"{"devices":{
+            "valid":{"ac_input":"1_000","ac_output":"１２","dc_output":true},
+            "mixed":{"ac_input":1e999,"ac_output":"5","dc_output":"-1"}
+        }}"#,
+        )
+        .unwrap();
+        let saved = super::load_totals(&path);
+        assert_eq!(
+            saved["valid"],
+            BTreeMap::from([
+                ("ac_input".into(), 1000.0),
+                ("ac_output".into(), 12.0),
+                ("dc_output".into(), 1.0)
+            ])
+        );
+        assert_eq!(saved["mixed"], BTreeMap::from([("ac_output".into(), 5.0)]));
+
+        let clock = Arc::new(FakeClock::default());
+        let mut energy = integrator(&path, std::time::Duration::from_secs(3600), &clock);
+        let established = readings(json!({"ac_input":"1_000","ac_output":"１２","dc_output":true}));
+        assert_eq!(
+            energy.update("valid", &established).unwrap(),
+            saved["valid"]
+        );
+        clock.advance(3600);
+        let second = readings(json!({"ac_input":"１_０００","ac_output":"1_2","dc_output":false}));
+        let updated = energy.update("valid", &second).unwrap();
+        assert_eq!(updated["ac_input"], 1001.0);
+        assert!((updated["ac_output"] - 12.012).abs() < 1e-12);
+        assert!((updated["dc_output"] - 1.0005).abs() < 1e-12);
+        assert_eq!(super::load_totals(&path)["mixed"], saved["mixed"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_energy_state_home() {
+        const CHILD: &str = "PECRON_ENERGY_HOME_CHILD";
+        if let Some(case) = std::env::var_os(CHILD) {
+            assert!(std::env::var_os("HOME").is_none());
+            let home = std::env::home_dir().expect("the current account has an OS home");
+            let user = std::process::Command::new("id")
+                .arg("-un")
+                .output()
+                .unwrap();
+            assert!(user.status.success());
+            let user = String::from_utf8(user.stdout).unwrap();
+            let named = PathBuf::from(format!("~{}/configured-energy.json", user.trim_end()));
+            if case == "override" {
+                assert_eq!(
+                    super::resolve_state_path(Some(named)).unwrap(),
+                    home.join("overridden-energy.json")
+                );
+            } else {
+                assert_eq!(
+                    super::resolve_state_path(None).unwrap(),
+                    home.join(super::ENERGY_STATE_FILE)
+                );
+                assert_eq!(
+                    super::resolve_state_path(Some(named)).unwrap(),
+                    home.join("configured-energy.json")
+                );
+                assert_eq!(
+                    super::resolve_state_path(Some("~/bare-tilde-energy.json".into())).unwrap(),
+                    home.join("bare-tilde-energy.json")
+                );
+            }
+            return;
+        }
+
+        for (case, override_path) in [("empty", ""), ("override", "~/overridden-energy.json")] {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "energy::tests::resolve_energy_state_home",
+                    "--nocapture",
+                ])
+                .env_remove("HOME")
+                .env_remove("USERPROFILE")
+                .env(CHILD, case)
+                .env(super::ENERGY_STATE_ENV, override_path)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{case}\n{}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn preserve_foreign_energy_temp() {
+        let root =
+            std::env::temp_dir().join(format!("pecron-energy-collision-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("energy.json");
+        let original = br#"{"devices":{"DEVICE":{"ac_input":1.25}}}"#;
+        fs::write(&path, original).unwrap();
+        let clock = Arc::new(FakeClock::default());
+        let mut energy = integrator(&path, DEFAULT_ENERGY_MAX_GAP, &clock);
+        energy
+            .totals
+            .get_mut("DEVICE")
+            .unwrap()
+            .insert("ac_input".into(), 2.5);
+
+        let foreign = root.join(".energy.json.foreign.tmp");
+        fs::write(&foreign, b"other writer").unwrap();
+        assert!(energy.save_totals_to_temporary(&foreign).is_err());
+        assert_eq!(fs::read(&foreign).unwrap(), b"other writer");
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        let invalid_dest = root.join("occupied");
+        fs::create_dir(&invalid_dest).unwrap();
+        fs::write(invalid_dest.join("previous"), b"preserve this").unwrap();
+        energy.path.clone_from(&invalid_dest);
+        let owned = root.join(".energy.json.owned.tmp");
+        let error = energy.save_totals_to_temporary(&owned).unwrap_err();
+        assert!(error.to_string().contains("cannot be replaced"));
+        assert!(!owned.exists());
+        assert_eq!(
+            fs::read(invalid_dest.join("previous")).unwrap(),
+            b"preserve this"
+        );
+
+        energy.path.clone_from(&path);
+        energy.save_totals().unwrap();
+        assert_eq!(super::load_totals(&path)["DEVICE"]["ac_input"], 2.5);
+        assert_eq!(fs::read(&foreign).unwrap(), b"other writer");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 3);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn diagnose_energy_state_load() {
+        let root =
+            std::env::temp_dir().join(format!("pecron-energy-warning-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("counters.json");
+        let read = |path: &std::path::Path| {
+            let mut warnings = Vec::new();
+            let totals =
+                super::load_totals_with_warning(path, |warning| warnings.push(warning.to_string()));
+            (totals, warnings)
+        };
+
+        let (missing, notices) = read(&path);
+        assert!(missing.is_empty() && notices.is_empty());
+
+        let expected =
+            BTreeMap::from([("device".into(), BTreeMap::from([("ac_input".into(), 1.25)]))]);
+        fs::write(&path, br#"{"devices":{"device":{"ac_input":1.25}}}"#).unwrap();
+        let (totals, notices) = read(&path);
+        assert_eq!(totals, expected);
+        assert!(notices.is_empty());
+
+        fs::write(&path, b"{SENSITIVE_ENERGY_PAYLOAD").unwrap();
+        let (malformed, notices) = read(&path);
+        assert!(malformed.is_empty());
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("counters.json") && notices[0].contains("invalid JSON"));
+        assert!(!notices[0].contains("SENSITIVE_ENERGY_PAYLOAD"));
+
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let read_error = fs::read(&path).unwrap_err().kind();
+        let (unreadable, notices) = read(&path);
+        assert!(unreadable.is_empty());
+        assert_eq!(notices.len(), 1);
+        assert!(
+            notices[0].contains("counters.json") && notices[0].contains(&format!("{read_error:?}"))
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[derive(Default)]
     struct FakeClock(Mutex<std::time::Duration>);

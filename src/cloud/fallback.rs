@@ -137,6 +137,55 @@ pub struct CloudRecoveryCooldown {
     interval: Duration,
 }
 
+/// Recovery state shared by long-running automatic monitor hosts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CloudRecoveryState {
+    offline: bool,
+    unplanned_fallback: bool,
+    last_attempt: Option<Duration>,
+}
+
+impl CloudRecoveryState {
+    /// Mark an explicit offline run. Explicit offline mode never retries cloud.
+    pub fn forced_offline() -> Self {
+        Self {
+            offline: true,
+            unplanned_fallback: false,
+            last_attempt: None,
+        }
+    }
+
+    /// Record an automatic fallback caused by a transient cloud failure.
+    pub fn fallback_at(now: Duration) -> Self {
+        Self {
+            offline: true,
+            unplanned_fallback: true,
+            last_attempt: Some(now),
+        }
+    }
+
+    /// Whether an automatic recovery attempt is currently eligible.
+    pub fn recovery_ready(&self, now: Duration, cooldown: CloudRecoveryCooldown) -> bool {
+        self.offline && self.unplanned_fallback && cooldown.is_ready(now, self.last_attempt)
+    }
+
+    /// Record an attempted recovery, including a failed phase-one probe.
+    pub fn record_attempt(&mut self, now: Duration) {
+        self.last_attempt = Some(now);
+    }
+
+    /// Commit a successful recovery after login and device resolution.
+    pub fn recovered(&mut self) {
+        self.offline = false;
+        self.unplanned_fallback = false;
+    }
+
+    /// Whether this state is an offline fallback eligible for recovery.
+    pub fn is_unplanned_fallback(&self) -> bool {
+        self.offline && self.unplanned_fallback
+    }
+}
+
 impl CloudRecoveryCooldown {
     /// Create a recovery cooldown. A zero duration allows a retry each cycle.
     pub fn new(interval: Duration) -> Self {
@@ -284,6 +333,47 @@ mod tests {
     }
 
     #[test]
+    fn cloud_recovery_cooldown_blocks_until_exact_boundary() {
+        let cooldown = CloudRecoveryCooldown::default();
+        let mut state = CloudRecoveryState::fallback_at(Duration::from_secs(100));
+        assert!(!state.recovery_ready(Duration::from_secs(399), cooldown));
+        assert!(state.recovery_ready(Duration::from_secs(400), cooldown));
+        state.record_attempt(Duration::from_secs(400));
+        assert!(!state.recovery_ready(Duration::from_secs(699), cooldown));
+        assert!(state.recovery_ready(Duration::from_secs(700), cooldown));
+    }
+
+    #[test]
+    fn cloud_recovery_forced_offline_never_retries() {
+        let state = CloudRecoveryState::forced_offline();
+        assert!(!state.is_unplanned_fallback());
+        assert!(!state.recovery_ready(
+            Duration::from_secs(10_000),
+            CloudRecoveryCooldown::default()
+        ));
+    }
+
+    #[test]
+    fn cloud_recovery_phase_one_failure_preserves_offline_state() {
+        let mut state = CloudRecoveryState::fallback_at(Duration::ZERO);
+        state.record_attempt(Duration::from_secs(300));
+        assert!(state.is_unplanned_fallback());
+        assert!(!state.recovery_ready(Duration::from_secs(599), CloudRecoveryCooldown::default()));
+        assert!(state.recovery_ready(Duration::from_secs(600), CloudRecoveryCooldown::default()));
+    }
+
+    #[test]
+    fn cloud_recovery_success_clears_unplanned_fallback_after_phase_one() {
+        let mut state = CloudRecoveryState::fallback_at(Duration::ZERO);
+        state.recovered();
+        assert!(!state.is_unplanned_fallback());
+        assert!(!state.recovery_ready(
+            Duration::from_secs(10_000),
+            CloudRecoveryCooldown::default()
+        ));
+    }
+
+    #[test]
     fn rest_fallback_uses_missing_stale_and_rest_only_rules() {
         let fresh_for = Duration::from_secs(120);
         assert!(should_fetch_rest(
@@ -420,8 +510,14 @@ mod tests {
     #[tokio::test]
     async fn typed_online_status_accepts_upstream_online_and_value_fields() {
         let (endpoint, server) = fake_api(vec![
-            (200, r#"{"code":200,"data":{"online":"1"}}"#),
-            (200, r#"{"code":200,"data":{"value":0}}"#),
+            (
+                200,
+                r#"{"code":200,"data":[{"productKey":"pk","deviceKey":"dk","online":"1"}]}"#,
+            ),
+            (
+                200,
+                r#"{"code":200,"data":[{"productKey":"pk","deviceKey":"dk","value":0}]}"#,
+            ),
         ])
         .await;
         let mut client = CloudClient::with_test_endpoint(Region::US, endpoint);
@@ -438,7 +534,7 @@ mod tests {
         assert_eq!(requests.len(), 2);
         assert!(
             String::from_utf8_lossy(&requests[0])
-                .starts_with("GET /v2/binding/enduserapi/getDeviceOnlineStatus?")
+                .starts_with("GET /v2/binding/enduserapi/userDeviceList?pageNum=1&pageSize=100")
         );
     }
 }
