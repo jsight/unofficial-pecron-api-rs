@@ -2390,7 +2390,7 @@ mod tests {
                 let runner = tokio::spawn(session.run(shutdown_rx));
                 assert_eq!(events.recv().await.unwrap(), CloudMqttEvent::Connected);
 
-                let mut caller = Box::pin(handle.publish_device_packet_with_timeout(
+                let mut caller = std::pin::pin!(handle.publish_device_packet_with_timeout(
                     "DK1",
                     vec![0xaa, 0xbb],
                     Duration::from_millis(100),

@@ -2463,7 +2463,7 @@ impl ManagedRuleRuntime {
                     .cloned()
                     .unwrap_or_else(|| DeviceTelemetry::from_kv(&observation.values))
             };
-        let telemetry = read.observation.as_ref().map(&telemetry_from_observation);
+        let telemetry = read.observation.as_ref().map(telemetry_from_observation);
         // A cache resync is a recovery snapshot, not proof that the current
         // accumulated fields arrived together as one fresh packet. The gap
         // marker still invalidates stale field provenance below.
@@ -2479,7 +2479,7 @@ impl ManagedRuleRuntime {
                     accumulated_telemetry: read
                         .accumulated_packets
                         .get(index)
-                        .map(&telemetry_from_observation),
+                        .map(telemetry_from_observation),
                     mqtt_field_versions: read
                         .accumulated_packets
                         .get(index)

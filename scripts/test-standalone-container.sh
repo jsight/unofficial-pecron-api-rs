@@ -49,7 +49,8 @@ assert service["network_mode"] == "host"
 mounts = {entry["target"]: entry for entry in service["volumes"]}
 config = mounts["/config/config.yaml"]
 assert config["type"] == "bind" and config["source"] == sys.argv[2]
-assert config["read_only"] and not config["bind"]["create_host_path"]
+# Compose versions can omit false-valued options from the rendered JSON.
+assert config["read_only"] and config.get("bind", {}).get("create_host_path", False) is False
 assert mounts["/data"]["type"] == "volume"
 assert mounts["/data"]["source"] in compose["volumes"]
 PY
