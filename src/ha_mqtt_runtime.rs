@@ -376,7 +376,18 @@ pub(super) async fn graceful_mqtt_disconnect(
             break;
         }
         match tokio::time::timeout_at(deadline, event_loop.poll()).await {
-            Ok(Ok(Event::Outgoing(Outgoing::Disconnect))) => break,
+            Ok(Ok(Event::Outgoing(Outgoing::Disconnect))) => {
+                // rumqttc has flushed DISCONNECT. Drain late broker replies until
+                // it closes the transport so unread ACKs cannot turn our close
+                // into a TCP reset. Stop at the original shutdown deadline.
+                if let Some(network) = &mut event_loop.network {
+                    let _ = tokio::time::timeout_at(deadline, async {
+                        while network.read().await.is_ok() {}
+                    })
+                    .await;
+                }
+                break;
+            }
             Ok(Ok(Event::Outgoing(Outgoing::Publish(packet_id)))) => {
                 publish_acks.outgoing_publish(packet_id).await;
             }
@@ -384,7 +395,12 @@ pub(super) async fn graceful_mqtt_disconnect(
                 publish_acks.acknowledge(puback.pkid).await;
             }
             Ok(Ok(_)) => {}
-            Ok(Err(_)) => tokio::time::sleep(Duration::from_millis(100)).await,
+            Ok(Err(_)) => {
+                tokio::time::sleep_until(
+                    deadline.min(tokio::time::Instant::now() + Duration::from_millis(100)),
+                )
+                .await;
+            }
             Err(_) => break,
         }
     }

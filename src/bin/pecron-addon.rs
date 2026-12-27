@@ -4941,7 +4941,6 @@ mod tests {
         first_window: oneshot::Sender<std::result::Result<(), String>>,
         reconnect: oneshot::Receiver<()>,
         replay_seen: oneshot::Sender<()>,
-        shutdown_seen: oneshot::Sender<()>,
     ) -> io::Result<()> {
         let (mut first, _) = listener.accept().await?;
         let (header, _) = read_packet(&mut first).await?;
@@ -5086,10 +5085,7 @@ mod tests {
                     write_packet(&mut second, 0x90, &ack).await?;
                 }
                 12 => write_packet(&mut second, 0xd0, &[]).await?,
-                14 => {
-                    let _ = shutdown_seen.send(());
-                    return Ok(());
-                }
+                14 => return Ok(()),
                 _ => {}
             }
         }
@@ -5242,13 +5238,11 @@ mod tests {
         online_seen: oneshot::Sender<()>,
         pending_seen: oneshot::Sender<()>,
         release_puback: oneshot::Receiver<()>,
-        shutdown_seen: oneshot::Sender<()>,
     ) -> io::Result<Vec<(String, String, u8, bool)>> {
         let (mut stream, _) = listener.accept().await?;
         let mut online_seen = Some(online_seen);
         let mut pending_seen = Some(pending_seen);
         let mut release_puback = Some(release_puback);
-        let mut shutdown_seen = Some(shutdown_seen);
         let mut messages = Vec::new();
         loop {
             let (header, body) = read_packet(&mut stream).await?;
@@ -5310,12 +5304,7 @@ mod tests {
                     ack.extend(vec![0; topics.len()]);
                     write_packet(&mut stream, 0x90, &ack).await?;
                 }
-                14 => {
-                    if let Some(sender) = shutdown_seen.take() {
-                        let _ = sender.send(());
-                    }
-                    return Ok(messages);
-                }
+                14 => return Ok(messages),
                 _ => {}
             }
         }
@@ -6608,7 +6597,6 @@ mod tests {
             let (first_window_sender, first_window_receiver) = oneshot::channel();
             let (reconnect_sender, reconnect_receiver) = oneshot::channel();
             let (replay_seen_sender, replay_seen_receiver) = oneshot::channel();
-            let (shutdown_seen_sender, shutdown_seen_receiver) = oneshot::channel();
             let broker = tokio::spawn(
                 fake_mqtt_broker_times_out_cleanup_then_retries_after_reconnect(
                     listener,
@@ -6616,7 +6604,6 @@ mod tests {
                     first_window_sender,
                     reconnect_receiver,
                     replay_seen_sender,
-                    shutdown_seen_sender,
                 ),
             );
 
@@ -6729,15 +6716,15 @@ mod tests {
                 .expect("reconnect confirms cleanup before command subscription")
                 .expect("fake broker observed ordered discovery and command replay");
             let _ = shutdown.send(true);
-            tokio::time::timeout(Duration::from_secs(3), shutdown_seen_receiver)
+            tokio::time::timeout(Duration::from_secs(4), broker)
                 .await
-                .expect("service completes graceful MQTT disconnect")
+                .expect("service sends graceful MQTT disconnect")
+                .expect("broker task joins")
                 .expect("broker observed DISCONNECT");
             tokio::time::timeout(Duration::from_secs(3), service)
                 .await
                 .expect("HA MQTT task stops")
                 .expect("HA MQTT task joins");
-            broker.await.unwrap().unwrap();
         })
         .await
         .expect("cleanup timeout, suppression, and reconnect retry complete within deadline");
@@ -6933,13 +6920,11 @@ mod tests {
             let (online_seen_sender, online_seen_receiver) = oneshot::channel();
             let (pending_seen_sender, pending_seen_receiver) = oneshot::channel();
             let (release_puback_sender, release_puback_receiver) = oneshot::channel();
-            let (shutdown_seen_sender, shutdown_seen_receiver) = oneshot::channel();
             let broker = tokio::spawn(fake_mqtt_broker_holds_bridge_offline_puback(
                 listener,
                 online_seen_sender,
                 pending_seen_sender,
                 release_puback_receiver,
-                shutdown_seen_sender,
             ));
 
             let device = Device {
@@ -7009,18 +6994,17 @@ mod tests {
                 .expect("bridge lock is available after the waiter is rejected");
             drop(bridge_guard);
 
-            // Let the broker acknowledge the abandoned QoS 1 packet so the
-            // client can finish its graceful DISCONNECT handshake.
+            // Let the broker send its late acknowledgement and read DISCONNECT.
             release_puback_sender.send(()).unwrap();
-            tokio::time::timeout(Duration::from_secs(4), shutdown_seen_receiver)
+            let messages = tokio::time::timeout(Duration::from_secs(4), broker)
                 .await
                 .expect("client sends graceful DISCONNECT after resolving the pending publish")
+                .expect("fake broker task joins")
                 .expect("fake broker sees graceful disconnect");
             tokio::time::timeout(Duration::from_secs(3), service)
                 .await
                 .expect("MQTT service shuts down")
                 .expect("MQTT service joins");
-            let messages = broker.await.unwrap().unwrap();
             assert!(messages.iter().any(|(topic, payload, qos, retained)| {
                 topic == "pecron/bridge/availability"
                     && payload == "offline"
@@ -7030,6 +7014,60 @@ mod tests {
         })
         .await
         .expect("pending bridge publish and shutdown interleaving completes within the deadline");
+    }
+
+    #[tokio::test]
+    async fn mqtt_disconnect_keeps_transport_open_for_late_broker_ack() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let options = MqttOptions::new(
+                "addon-disconnect-drain-test",
+                Broker::tcp("127.0.0.1", listener.local_addr().unwrap().port()),
+            );
+            let (client, mut event_loop) = AsyncClient::new(options, 8);
+            let (disconnect_seen, broker_observation) = oneshot::channel();
+            let (close_broker, close_signal) = oneshot::channel();
+            let broker = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                assert_eq!(read_packet(&mut stream).await.unwrap().0, 0x10);
+                write_packet(&mut stream, 0x20, &[0, 0]).await.unwrap();
+                let (header, body) = read_packet(&mut stream).await.unwrap();
+                assert_eq!(header, 0x32);
+                let topic_len = usize::from(u16::from_be_bytes([body[0], body[1]]));
+                let packet_id = &body[2 + topic_len..4 + topic_len];
+                assert_eq!(read_packet(&mut stream).await.unwrap(), (0xe0, vec![]));
+                write_packet(&mut stream, 0x40, packet_id).await.unwrap();
+                disconnect_seen.send(()).unwrap();
+                close_signal.await.unwrap();
+            });
+            assert!(matches!(
+                event_loop.poll().await.unwrap(),
+                Event::Incoming(Incoming::ConnAck(_))
+            ));
+            client
+                .try_publish("pecron/test/state", QoS::AtLeastOnce, false, "{}")
+                .unwrap();
+            assert!(matches!(
+                event_loop.poll().await.unwrap(),
+                Event::Outgoing(Outgoing::Publish(_))
+            ));
+            let mut disconnect = tokio::spawn(async move {
+                graceful_mqtt_disconnect(&client, &mut event_loop, &RumqttPublishAcks::default())
+                    .await;
+            });
+            broker_observation.await.expect("broker read DISCONNECT");
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), &mut disconnect)
+                    .await
+                    .is_err(),
+                "client closes only after the broker or the shutdown deadline"
+            );
+            close_broker.send(()).unwrap();
+            broker.await.unwrap();
+            disconnect.await.unwrap();
+        })
+        .await
+        .expect("broker closure completes the graceful disconnect");
     }
 
     #[tokio::test(start_paused = true)]

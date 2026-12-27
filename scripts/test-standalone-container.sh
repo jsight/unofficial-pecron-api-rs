@@ -99,7 +99,9 @@ if [ ! -f "$test_root/data/rule-state.json" ]; then
     "$engine" logs "$container"
     exit 1
 fi
-python3 - "$test_root/data/rule-state.json" <<'PY'
+# Read the private state file using the same container identity as the writer.
+"$engine" exec "$container" cat /data/rule-state.json >"$test_root/rule-state.json"
+python3 - "$test_root/rule-state.json" <<'PY'
 import json
 import sys
 from pathlib import Path
