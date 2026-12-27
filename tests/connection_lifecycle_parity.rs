@@ -2734,9 +2734,11 @@ async fn cloud_token_expiry_reauthenticates_and_resubscribes() {
         .unwrap();
     let due_at = UNIX_EPOCH + Duration::from_secs(initial_exp - 300);
     let lead = Duration::from_secs(300);
-    assert!(!client.token_needs_refresh(due_at - Duration::from_nanos(1), lead));
+    // SystemTime on Windows represents time in 100 ns intervals.
+    let boundary_offset = Duration::from_micros(1);
+    assert!(!client.token_needs_refresh(due_at - boundary_offset, lead));
     assert!(!client.token_needs_refresh(due_at, lead));
-    assert!(client.token_needs_refresh(due_at + Duration::from_nanos(1), lead));
+    assert!(client.token_needs_refresh(due_at + boundary_offset, lead));
 
     let device = Device {
         product_key: "product".into(),
